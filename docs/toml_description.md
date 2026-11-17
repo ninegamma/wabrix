@@ -321,8 +321,18 @@ Runs a WASM module that processes each incoming packet and routes output.
 
 | `args` key | Required | Description |
 |------------|----------|-------------|
-| `wasm_file_path` | **yes** | Absolute path to the `.wasm` module. |
+| `wasm_file_path` | **yes** | Path to the `.wasm` module. `$NAME` and `${NAME}` environment variables are expanded when the configuration is loaded. The referenced variable must be set. |
 | `umem` | **yes** | UMEM `id` frames belong to. For multi-worker pipelines, this may be an array with one value per worker. |
+
+Environment-variable expansion applies to node argument keys ending in
+`_file_path` in both `args` and `hot_args`. For example:
+
+```toml
+hot_args = { wasm_file_path = "${HOME}/plugins/filter.wasm" }
+```
+
+Wabrix substitutes these references directly; it does not run a shell or
+perform command substitution, word splitting, or tilde expansion.
 
 `node_data` key/value pairs are passed as initial state to the WASM module.
 

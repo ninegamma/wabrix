@@ -17,6 +17,81 @@ use wabrix_base::RuntimeUmemConfig;
 
 const NAPI_POLL_TIMEOUT_NS_LIMIT: u64 = 1_000_000_000;
 
+fn is_environment_variable_start(ch: char) -> bool {
+    ch == '_' || ch.is_ascii_alphabetic()
+}
+
+fn is_environment_variable_continue(ch: char) -> bool {
+    is_environment_variable_start(ch) || ch.is_ascii_digit()
+}
+
+/// Expands `$NAME` and `${NAME}` references without invoking a shell.
+fn expand_environment_variables(value: &str) -> Result<String> {
+    let chars: Vec<char> = value.chars().collect();
+    let mut expanded = String::with_capacity(value.len());
+    let mut index = 0;
+
+    while index < chars.len() {
+        if chars[index] != '$' {
+            expanded.push(chars[index]);
+            index += 1;
+            continue;
+        }
+
+        let variable_start = index + 1;
+        if chars.get(variable_start) == Some(&'{') {
+            let name_start = variable_start + 1;
+            let mut name_end = name_start;
+            while name_end < chars.len() && is_environment_variable_continue(chars[name_end]) {
+                name_end += 1;
+            }
+            if name_end == name_start || chars.get(name_end) != Some(&'}') {
+                return Err(anyhow!(
+                    "invalid environment variable reference in path `{value}`; use `$NAME` or `${{NAME}}`"
+                ));
+            }
+
+            let name: String = chars[name_start..name_end].iter().collect();
+            let replacement = std::env::var(&name).map_err(|error| {
+                anyhow!("environment variable `${name}` in path `{value}` is unavailable: {error}")
+            })?;
+            expanded.push_str(&replacement);
+            index = name_end + 1;
+        } else if chars
+            .get(variable_start)
+            .copied()
+            .is_some_and(is_environment_variable_start)
+        {
+            let mut name_end = variable_start + 1;
+            while name_end < chars.len() && is_environment_variable_continue(chars[name_end]) {
+                name_end += 1;
+            }
+
+            let name: String = chars[variable_start..name_end].iter().collect();
+            let replacement = std::env::var(&name).map_err(|error| {
+                anyhow!("environment variable `${name}` in path `{value}` is unavailable: {error}")
+            })?;
+            expanded.push_str(&replacement);
+            index = name_end;
+        } else {
+            expanded.push('$');
+            index += 1;
+        }
+    }
+
+    Ok(expanded)
+}
+
+fn expand_file_path_args(args: &mut HashMap<String, String>, context: &str) -> Result<()> {
+    for (key, value) in args {
+        if key.ends_with("_file_path") {
+            *value = expand_environment_variables(value)
+                .map_err(|error| anyhow!("failed to expand `{context}.{key}`: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Persisted position of a single graph node, stored under [layout] in wabrix.toml.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct SavedPosition {
@@ -596,6 +671,10 @@ impl WabricksConfig {
         let mut config: WabricksConfig = toml::from_str(toml_str)?;
         for pipeline in &mut config.pipelines {
             for node in &mut pipeline.nodes {
+                let context = format!("pipeline `{}`, node `{}`", pipeline.name, node.id);
+                expand_file_path_args(&mut node.args, &format!("{context}.args"))?;
+                expand_file_path_args(&mut node.hot_args, &format!("{context}.hot_args"))?;
+
                 if node.node_type == "PacketGenerator" {
                     node.args.remove("cmd");
                 }
