@@ -15,7 +15,7 @@ pub(crate) use crate::{BatchRx, BatchTx};
 use crossbeam_channel::Receiver;
 use separator::Separatable;
 use wabrix_api::helpers::parse_suffixed_number;
-use wabrix_api::{StandardOpcode, MAX_BATCH_SIZE};
+use wabrix_api::{StandardOpcode, RX_TIMESTAMP_METADATA_KEY, MAX_BATCH_SIZE};
 use wabrix_base::common::formatting::PreciseSeparator;
 use wabrix_base::frame_registry::{set_tsc_frequency, set_worker_frame_registry};
 use wabrix_base::node_instance_id::NodeInstanceId;
@@ -256,11 +256,16 @@ impl PipelineFactory {
                             queue_id, iface
                         ))?;
 
+                    let rx_timestamp_binding = node_instance
+                        .node_config
+                        .metadata_binding(RX_TIMESTAMP_METADATA_KEY);
+
                     Box::new(BatchRxNode::new(
                         my_id.clone(),
                         next_id,
                         rx_source,
                         batch_size,
+                        rx_timestamp_binding,
                     ))
                 }
 
@@ -728,6 +733,9 @@ impl PipelineFactory {
                         .node_data
                         .clone()
                         .unwrap_or_default();
+                    node_instance
+                        .node_config
+                        .add_metadata_bindings(&mut base_node_data);
                     if let Some(batch_size) = node_instance.node_config.args.get("batch_size") {
                         base_node_data.insert("batch_size".to_string(), batch_size.clone());
                     }

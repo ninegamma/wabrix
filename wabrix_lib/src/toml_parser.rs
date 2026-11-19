@@ -1,5 +1,8 @@
 // src/config/mod.rs
 use crate::config::hot_config::NodeDynamicState;
+use crate::nodes::{
+    metadata_use_for_node, MetadataAccess, MetadataFieldType, MetadataUse, RX_TIMESTAMP_ARG,
+};
 use crate::system_builder::SystemBuilder;
 use crate::xsocket::XdpSocketConfig;
 use anyhow::{anyhow, Result};
@@ -11,6 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 use ts_rs::TS;
 use wabrix_api::helpers::parse_suffixed_number;
+use wabrix_api::MetadataFieldBinding;
 use wabrix_base::frame_registry::MAX_UMEM;
 use wabrix_base::node_instance_id::NodeInstanceId;
 use wabrix_base::RuntimeUmemConfig;
@@ -567,6 +571,15 @@ pub struct NodeConfig {
     pub routes: Vec<String>,
     #[serde(default)]
     pub queues: Option<Vec<u32>>,
+    /// Custom packet metadata fields used by this Wasm node. Native node
+    /// metadata is defined by node code and selected through args. Wasm nodes
+    /// receive bindings as `wabrix.metadata.<key> = "<type>:<offset>:<bit>"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metadata: Vec<MetadataFieldConfig>,
+    /// Runtime bindings derived from code-defined and Wasm-declared metadata.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub(crate) metadata_bindings: HashMap<String, BoundMetadataField>,
     #[serde(default, deserialize_with = "deserialize_args")]
     pub args: HashMap<String, String>,
     /// Hot-updatable args: parsed once at startup, then mirrored into the typed
@@ -582,6 +595,91 @@ pub struct NodeConfig {
     // * Allows overriding the pipeline-level state
     pub desired_state: Option<PipelineLifecycle>,
 }
+
+/// A custom metadata field declared for a Wasm node.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
+#[serde(deny_unknown_fields)]
+pub struct MetadataFieldConfig {
+    /// Semantic name shared with the Wasm implementation.
+    pub key: String,
+    /// Primitive payload type supported by the metadata cache.
+    #[serde(rename = "type")]
+    pub field_type: MetadataFieldType,
+    /// Whether this Wasm node reads, writes, or both reads and writes the field.
+    pub access: MetadataAccess,
+    /// Writers default to cached placement. `false` is rejected until spillover exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_preferred: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BoundMetadataField {
+    pub(crate) field_type: MetadataFieldType,
+    pub(crate) binding: MetadataFieldBinding,
+}
+
+fn metadata_uses_for_node(node: &NodeConfig) -> Result<Vec<MetadataUse>> {
+    if !node.metadata.is_empty() && node.node_type != "WasmEngine" {
+        return Err(anyhow!(
+            "Pipeline node '{}': custom metadata declarations are supported only by WasmEngine nodes",
+            node.id
+        ));
+    }
+
+    let mut uses = Vec::with_capacity(node.metadata.len() + 1);
+    if let Some(metadata_use) = metadata_use_for_node(
+        &node.id,
+        &node.node_type,
+        node.args.get(RX_TIMESTAMP_ARG).map(String::as_str),
+    )? {
+        uses.push(metadata_use);
+    }
+
+    let mut node_keys = HashSet::new();
+    for metadata in &node.metadata {
+        if metadata.key.trim().is_empty() {
+            return Err(anyhow!(
+                "Node '{}': metadata key must not be empty",
+                node.id
+            ));
+        }
+        if !node_keys.insert(metadata.key.as_str())
+            || uses
+                .iter()
+                .any(|field| field.key.as_str() == metadata.key.as_str())
+        {
+            return Err(anyhow!(
+                "Node '{}': metadata key '{}' is declared more than once",
+                node.id,
+                metadata.key
+            ));
+        }
+
+        if metadata.access == MetadataAccess::Read && metadata.cache_preferred.is_some() {
+            return Err(anyhow!(
+                "Node '{}': read-only metadata key '{}' cannot set cache_preferred",
+                node.id,
+                metadata.key
+            ));
+        }
+        if metadata.access != MetadataAccess::Read && metadata.cache_preferred == Some(false) {
+            return Err(anyhow!(
+                "Node '{}': metadata key '{}' requests UMEM placement, but metadata spill-over is not supported",
+                node.id,
+                metadata.key
+            ));
+        }
+
+        uses.push(MetadataUse {
+            key: metadata.key.clone(),
+            field_type: metadata.field_type,
+            access: metadata.access,
+        });
+    }
+
+    Ok(uses)
+}
+
 #[derive(Debug, Clone)]
 pub struct NodeInstance {
     pub node_config: NodeConfig,
@@ -616,7 +714,29 @@ impl NodeConfig {
             );
         }
 
+        self.add_metadata_bindings(&mut data);
+
         data
+    }
+
+    pub(crate) fn add_metadata_bindings(&self, data: &mut HashMap<String, String>) {
+        for (key, field) in &self.metadata_bindings {
+            data.insert(
+                format!("wabrix.metadata.{key}"),
+                format!(
+                    "{}:{}:{}",
+                    field.field_type.as_str(),
+                    field.binding.byte_offset,
+                    field.binding.validity_bit
+                ),
+            );
+        }
+    }
+
+    pub(crate) fn metadata_binding(&self, key: &str) -> Option<MetadataFieldBinding> {
+        self.metadata_bindings
+            .get(key)
+            .map(|field| field.binding)
     }
 
     /// Resolve an argument which may be specified once per pipeline worker.
@@ -681,6 +801,7 @@ impl WabricksConfig {
             }
         }
         config.validate()?;
+        config.assign_metadata_bindings()?;
         Ok(config)
     }
 
@@ -696,6 +817,64 @@ impl WabricksConfig {
 
     pub fn set_worker_core(&mut self, core: usize) {
         self.wabrix.workers[0].core = core;
+    }
+
+    fn assign_metadata_bindings(&mut self) -> Result<()> {
+        for pipeline in &mut self.pipelines {
+            let mut bindings: HashMap<String, BoundMetadataField> = HashMap::new();
+            let mut payload_bytes = 0usize;
+            let mut validity_bits = 0usize;
+
+            for node in &mut pipeline.nodes {
+                node.metadata_bindings.clear();
+                for metadata_use in metadata_uses_for_node(node)? {
+                    let bound_field = if let Some(bound_field) = bindings.get(&metadata_use.key) {
+                        if bound_field.field_type != metadata_use.field_type {
+                            return Err(anyhow!(
+                                "Pipeline '{}': metadata key '{}' has conflicting types",
+                                pipeline.name,
+                                metadata_use.key
+                            ));
+                        }
+                        *bound_field
+                    } else {
+                        if validity_bits == 16 {
+                            return Err(anyhow!(
+                                "Pipeline '{}': metadata declares more than 16 distinct fields; PduCore has a 16-bit validity mask",
+                                pipeline.name
+                            ));
+                        }
+
+                        let field_bytes = metadata_use.field_type.byte_width();
+                        let end = payload_bytes + field_bytes;
+                        if end > 16 {
+                            return Err(anyhow!(
+                                "Pipeline '{}': metadata field '{}' needs {} payload bytes, exceeding the 16-byte PduCore cache",
+                                pipeline.name,
+                                metadata_use.key,
+                                end
+                            ));
+                        }
+
+                        let bound_field = BoundMetadataField {
+                            field_type: metadata_use.field_type,
+                            binding: MetadataFieldBinding {
+                                byte_offset: payload_bytes as u8,
+                                validity_bit: validity_bits as u8,
+                            },
+                        };
+                        bindings.insert(metadata_use.key.clone(), bound_field);
+                        payload_bytes = end;
+                        validity_bits += 1;
+                        bound_field
+                    };
+
+                    node.metadata_bindings
+                        .insert(metadata_use.key, bound_field);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -788,6 +967,8 @@ impl WabricksConfig {
                         node_type: "PacketGenerator".to_string(),
                         routes: vec![format!("wire.tx_sink_{}", worker_id)],
                         queues: None,
+                        metadata: Vec::new(),
+                        metadata_bindings: HashMap::new(),
                         args: {
                             let mut args = HashMap::new();
                             args.insert("umem".to_string(), "0".to_string());
@@ -817,6 +998,8 @@ impl WabricksConfig {
                         node_type: "BatchTxNode".to_string(),
                         routes: vec![],
                         queues: Some(vec![worker_id as u32]),
+                        metadata: Vec::new(),
+                        metadata_bindings: HashMap::new(),
                         args: {
                             let mut args = HashMap::new();
                             args.insert("sink_type".to_string(), "xsk".to_string());
@@ -1228,6 +1411,67 @@ impl WabricksConfig {
                     "Pipeline '{}': must have at least one node",
                     pipeline.name
                 ));
+            }
+
+            // Native metadata comes from node code; Wasm nodes may declare
+            // custom typed fields in TOML. Both feed the same pipeline layout.
+            let mut metadata_writers = HashSet::new();
+            let mut metadata_readers = HashSet::new();
+            let mut metadata_types = HashMap::new();
+            for node in &pipeline.nodes {
+                for metadata_use in metadata_uses_for_node(node)? {
+                    if let Some(previous_type) = metadata_types.get(&metadata_use.key) {
+                        if *previous_type != metadata_use.field_type {
+                            return Err(anyhow!(
+                                "Pipeline '{}': metadata key '{}' has conflicting types in node '{}'",
+                                pipeline.name,
+                                metadata_use.key,
+                                node.id
+                            ));
+                        }
+                    } else {
+                        metadata_types
+                            .insert(metadata_use.key.clone(), metadata_use.field_type);
+                    }
+
+                    match metadata_use.access {
+                        MetadataAccess::Read => {
+                            metadata_readers.insert(metadata_use.key);
+                        }
+                        MetadataAccess::Write => {
+                            if node.node_type == "BatchRxNode" {
+                                let interface_name =
+                                    node.args.get("interface").map(String::as_str);
+                                let rx_timestamp_enabled = interface_name
+                                    .and_then(|name| {
+                                        section.ifaces.iter().find(|iface| iface.name == name)
+                                    })
+                                    .is_some_and(|iface| iface.rx_timestamp);
+                                if !rx_timestamp_enabled {
+                                    return Err(anyhow!(
+                                        "Pipeline '{}': BatchRxNode '{}' selects RX timestamp metadata, but its interface has RX timestamp collection disabled",
+                                        pipeline.name,
+                                        node.id
+                                    ));
+                                }
+                            }
+                            metadata_writers.insert(metadata_use.key);
+                        }
+                        MetadataAccess::ReadWrite => {
+                            metadata_readers.insert(metadata_use.key.clone());
+                            metadata_writers.insert(metadata_use.key);
+                        }
+                    }
+                }
+            }
+            for key in metadata_readers {
+                if !metadata_writers.contains(&key) {
+                    return Err(anyhow!(
+                        "Pipeline '{}': node metadata selects '{}' for reading, but no node selects it for writing",
+                        pipeline.name,
+                        key
+                    ));
+                }
             }
 
             // Collect node IDs and validate uniqueness within pipeline
@@ -2014,6 +2258,8 @@ impl WabricksConfig {
                             node_type: node_conf.node_type.clone(),
                             routes: node_conf.routes.clone(),
                             queues: Some(assigned_queue),
+                            metadata: node_conf.metadata.clone(),
+                            metadata_bindings: node_conf.metadata_bindings.clone(),
                             args,
                             hot_args: node_conf.hot_args.clone(),
                             node_data: node_conf.node_data.clone(),

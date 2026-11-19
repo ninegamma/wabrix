@@ -2841,7 +2841,6 @@ dependencies = [
 [[package]]
 name = "wabrix_api"
 version = "0.7.0"
-source = "git+https://github.com/ninegamma/wabrix_api.git?branch=main#f8ad9f31947d03a2dbabdb08c8def4aebfac2099"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -3747,7 +3746,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 [[package]]
 name = "xdpcore-sys"
 version = "0.1.1"
-source = "git+https://github.com/ninegamma/xsk-core.git?branch=main#3e950a04a108648992e2dc034e8597f42e31f562"
+source = "git+https://github.com/ninegamma/xsk-core.git?branch=main#bfb3e5a0013ad5d5b562d45f8b8166698ce6eed4"
 dependencies = [
  "cc",
  "libbpf-sys",
@@ -3756,8 +3755,8 @@ dependencies = [
 
 [[package]]
 name = "xsk-core"
-version = "0.3.1"
-source = "git+https://github.com/ninegamma/xsk-core.git?branch=main#3e950a04a108648992e2dc034e8597f42e31f562"
+version = "0.3.2"
+source = "git+https://github.com/ninegamma/xsk-core.git?branch=main#bfb3e5a0013ad5d5b562d45f8b8166698ce6eed4"
 dependencies = [
  "bitflags 2.13.1",
  "cfg-if",

@@ -95,7 +95,10 @@ pub fn reconcile_config(
             };
 
             // Structural changes require a full restart
-            if current_node.node_type != target_node.node_type {
+            if current_node.node_type != target_node.node_type
+                || current_node.metadata != target_node.metadata
+                || current_node.metadata_bindings != target_node.metadata_bindings
+            {
                 return ReconciliationResult::FullRestart;
             }
 
@@ -284,6 +287,8 @@ mod tests {
                     node_type: node_type.into(),
                     routes: Vec::new(),
                     queues: None,
+                    metadata: Vec::new(),
+                    metadata_bindings: HashMap::new(),
                     args: HashMap::new(),
                     hot_args: HashMap::new(),
                     node_data,

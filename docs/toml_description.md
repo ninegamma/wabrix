@@ -216,6 +216,9 @@ Each pipeline contains an array of node tables declared with `[[pipelines.nodes]
 | `hot_args` | inline table or table section | no | Live-updatable key/value arguments. Same value types as `args`. Take precedence over `args` for the same key. Always serialized as an inline table on save. See [Hot Args](#hot-args) below. |
 | `node_data` | inline table | no | Initial state/configuration passed into WASM modules. Same value types as `args`. |
 
+For packet metadata declarations and their cache bindings, see
+[Packet Metadata](metadata.md).
+
 ---
 
 ### Hot Args

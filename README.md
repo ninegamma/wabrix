@@ -64,10 +64,10 @@ workloads that require extreme throughput per core while avoiding long latency t
 This example ([`gen_engine_1w.toml`](wabrix/examples/gen_engine_1w.toml)) is tuned for high throughput with batch sizes configured to 512 packets. 
 Nevertheless, the 99% percentile limit is still at 100 microseconds and the 99.9% percentile at 150 microseconds.
 
-The generator is
+The [generator](https://github.com/ninegamma/wabrix_plugins/blob/main/plugins/generator_engine/src/lib.rs) is
 configured for 17 Mpps of UDP traffic on worker core 2. Packets leave one port
 of the Intel E830VDA2 NIC, cross a DAC to its other port, packet headers get parsed by a native FastParserNode, and finally packets reach the
-single-core inspector on worker core 3 for latency measurement. The run is using NAPI busy polling,
+single-core [inspector](https://github.com/ninegamma/wabrix_plugins/blob/main/plugins/inspector_engine/src/lib.rs) on worker core 3 for latency measurement. The run is using NAPI busy polling,
 i.e., no extra cores for softirq interrupts.
 
 ```mermaid

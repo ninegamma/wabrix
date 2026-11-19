@@ -1,8 +1,100 @@
+use anyhow::{anyhow, Result};
 use crossbeam_utils::CachePadded;
+use serde::{Deserialize, Serialize};
 use std::arch::x86_64::_rdtsc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use ts_rs::TS;
 use wabrix_base::interface::batch::Batch;
+use wabrix_api::{MetadataFieldBinding, RX_TIMESTAMP_METADATA_KEY};
+
+/// Node argument that opts into the built-in RX timestamp field.
+pub(crate) const RX_TIMESTAMP_ARG: &str = "rx_timestamp";
+/// The only supported cache policy while UMEM spillover is not implemented.
+pub(crate) const METADATA_CACHE_PREFERRED: &str = "cache_preferred";
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, TS)]
+#[serde(rename_all = "lowercase")]
+pub enum MetadataFieldType {
+    U8,
+    U16,
+    U32,
+    U64,
+}
+
+impl MetadataFieldType {
+    pub(crate) fn byte_width(self) -> usize {
+        match self {
+            Self::U8 => 1,
+            Self::U16 => 2,
+            Self::U32 => 4,
+            Self::U64 => 8,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::U8 => "u8",
+            Self::U16 => "u16",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum MetadataAccess {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MetadataUse {
+    pub(crate) key: String,
+    pub(crate) field_type: MetadataFieldType,
+    pub(crate) access: MetadataAccess,
+}
+
+/// Returns the metadata contract implemented by a node for the selected option.
+/// `BatchRxNode` writes the RX timestamp, while a Wasm node may consume it.
+pub(crate) fn metadata_use_for_node(
+    node_id: &str,
+    node_type: &str,
+    policy: Option<&str>,
+) -> Result<Option<MetadataUse>> {
+    let Some(policy) = policy else {
+        return Ok(None);
+    };
+
+    if policy != METADATA_CACHE_PREFERRED {
+        return Err(anyhow!(
+            "Node '{}': '{}' only supports the value '{}' while metadata spill-over is not supported",
+            node_id,
+            RX_TIMESTAMP_ARG,
+            METADATA_CACHE_PREFERRED
+        ));
+    }
+
+    let access = match node_type {
+        "BatchRxNode" => MetadataAccess::Write,
+        "WasmEngine" => MetadataAccess::Read,
+        _ => {
+            return Err(anyhow!(
+                "Node '{}': '{}' is supported only by BatchRxNode and WasmEngine",
+                node_id,
+                RX_TIMESTAMP_ARG
+            ));
+        }
+    };
+
+    Ok(Some(MetadataUse {
+        key: RX_TIMESTAMP_METADATA_KEY.to_string(),
+        field_type: MetadataFieldType::U64,
+        access,
+    }))
+}
 
 pub struct BatchRxNode {
     id: NodeId,
@@ -10,6 +102,7 @@ pub struct BatchRxNode {
     rx_source: Box<dyn BatchRx + Send>,
     received_packets: u64,
     batch_size: usize,
+    rx_timestamp_binding: Option<MetadataFieldBinding>,
     #[cfg(feature = "profiling")]
     total_cycles: u64,
     #[cfg(feature = "profiling")]
@@ -30,6 +123,7 @@ impl BatchRxNode {
         next_node: NodeId,
         rx_source: Box<dyn BatchRx + Send>,
         batch_size: usize,
+        rx_timestamp_binding: Option<MetadataFieldBinding>,
     ) -> Self {
         Self {
             id,
@@ -37,6 +131,7 @@ impl BatchRxNode {
             rx_source,
             received_packets: 0,
             batch_size,
+            rx_timestamp_binding,
             #[cfg(feature = "profiling")]
             total_cycles: 0,
             #[cfg(feature = "profiling")]
@@ -71,6 +166,18 @@ impl Node for BatchRxNode {
         let result = match self.rx_source.receive_into_batch(batch, self.batch_size) {
             Ok(count) => {
                 if count > 0 {
+                    if let Some(binding) = self.rx_timestamp_binding {
+                        for pdu in batch.iter_mut() {
+                            let timestamp = pdu.w.rx_timestamp();
+                            if timestamp != 0 {
+                                // The binding was validated during TOML parsing. This
+                                // allocation-free write publishes the RX timestamp to
+                                // downstream nodes through the shared PduCore cache.
+                                let _ = pdu.w.metadata_cache_mut().set_u64(binding, timestamp);
+                            }
+                        }
+                    }
+
                     // trace!("Source {}: received {} packets", self.id, count);
                     self.received_packets += count as u64;
 
