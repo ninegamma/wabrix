@@ -10,13 +10,18 @@ spillover into UMEM is not implemented.
 
 ## Cache layout
 
-`SharedPdu` remains 64 bytes and `PduCore` remains 56 bytes. The 18-byte
-metadata region starts at byte offset 38 in `PduCore`:
+`SharedPdu` is 64 bytes and `PduCore` is 56 bytes. The 20-byte metadata region
+starts at byte offset 36 in `PduCore`:
 
 | PduCore offset | Size | Cache field |
 | --- | ---: | --- |
-| 38–39 | 2 bytes | `valid_mask`, one bit per configured field |
-| 40–55 | 16 bytes | Packed metadata payload |
+| 36–37 | 2 bytes | `valid_mask`, one bit per configured field |
+| 38–55 | 18 bytes | Packed metadata payload |
+
+The four one-byte fields before the cache are `umem_group_id` at offset 32,
+`frame_size_log2` at 33, `worker_id` at 34, and `timer_kind` at 35. The
+current UMEM group limit is 128, so all valid group IDs fit in `u8`. `timer_kind`
+is separate from the metadata cache and cannot be overwritten by a cache write.
 
 Fields are packed consecutively in the order their keys are first encountered
 while Wabrix walks the nodes in a pipeline. There is no padding between fields.
@@ -24,7 +29,7 @@ Each distinct key gets one payload range and one validity bit; later nodes that
 use the same key share that binding. Multi-byte values are encoded little
 endian. Supported field types are `u8`, `u16`, `u32`, and `u64`.
 
-The current limits are 16 distinct keys per pipeline and 16 total payload
+The current limits are 16 distinct keys per pipeline and 18 total payload
 bytes. A configuration that exceeds either limit is rejected while loading.
 There is no automatic spillover or alternate placement: fields must fit in the
 PduCore cache.
@@ -58,8 +63,10 @@ args = { umem = "1", rx_timestamp = "cache_preferred" }
 ```
 
 For `rx-timestamp`, `BatchRxNode` is the writer and `WasmEngine` is a reader.
-RX timestamp collection must also be enabled on the interface as shown above.
-If the RX timestamp is zero, the native writer does not mark the field valid.
+Setting `rx_timestamp = true` on the interface requests hardware timestamp
+collection. The metadata field is written even when hardware collection is
+disabled or no hardware timestamp is returned; in that case, the RX TSC is
+used.
 
 Wasm nodes may declare custom fields with `[[pipelines.nodes.metadata]]`:
 
@@ -114,7 +121,7 @@ Wabrix adds one startup-data key for each metadata field used by a Wasm node:
 wabrix.metadata.<key> = "<type>:<byte_offset>:<validity_bit>"
 ```
 
-The value describes the field's type, byte offset within the 16-byte payload,
+The value describes the field's type, byte offset within the 18-byte payload,
 and bit index in the 16-bit validity mask. For the current `g1w_meta.toml`
 layout, the `rx-timestamp` binding is `u64:0:0` and the `bucket` binding is
 `u8:8:1`. These positions follow from the fields first encountered in that
@@ -135,30 +142,27 @@ successful writes set that bit. The access role in TOML documents and validates
 the pipeline contract, but the plugin must still implement the corresponding
 read or write using its binding.
 
-## Current transition from legacy PduCore fields
+## PduCore metadata storage
 
-The 18-byte metadata region is a union of the generic cache view and a
-temporary legacy view for flags, timer kind, RX timestamp, and software
-timestamp. Those views overlap:
+`PduCore.metadata` is a `PduMetadata` struct containing only the generic
+`PduMetadataCache`, with a 16-bit validity mask followed by 18 payload bytes.
+The cache is 20 bytes at PduCore offset 36. `PduCore` is 56 bytes, and
+`SharedPdu` is 64 bytes. Timer kind is stored separately in `PduCore`.
 
-- The validity mask occupies the bytes previously used for legacy flags and
-  timer kind.
-- Payload bytes 0–7 overlap the legacy RX timestamp. This is why the current
-  `rx-timestamp` cache binding reuses payload offset 0.
-- Payload byte 8 onward overlaps the legacy software timestamp. In the example,
-  writing `bucket` changes the first byte of that legacy timestamp after the
-  inspector has used it to calculate delay.
+The built-in `rx-timestamp` value occupies payload bytes 0–7 according to its
+assigned binding. Other configured fields are packed after it and share the
+remaining 10 payload bytes in declaration order. Rust and C expose the same
+cache-only layout and assert its size and offsets.
 
-Code that uses the generic cache must not assume overlapping legacy fields
-remain unchanged. The cache and legacy views are transitional and are not
-independent storage areas.
+RX timestamps are read and written through the configured metadata binding and
+the typed `metadata_u64` packet methods.
 
 ## Implementation references
 
 - TOML declarations, validation, layout assignment, and startup bindings:
   `wabrix_lib/src/toml_parser.rs`
 - Built-in `rx_timestamp` node contract and RX cache write:
-  `wabrix_lib/src/nodes.rs`
+  `wabrix_lib/src/nodes.rs` and `wabrix_lib/src/xsocket/rx.rs`
 - Typed cache representation and packet accessors in the sibling SDK:
   `wabrix_api/src/shared_memory.rs` and `wabrix_api/src/packet.rs`
 - Wasm `bucket` writer and `U8Counter` reader in the sibling plugins workspace:

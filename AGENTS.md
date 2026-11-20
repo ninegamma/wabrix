@@ -187,3 +187,5 @@ sudo ./bin/ipblower --help
 3. **Minimal Diffs:** When asked to fix a function, output only the relevant function or module diff — not the entire file.
 4. **Feature Gates:** Always check whether code belongs behind the `wasm`, `profiling`, or `performance` feature flags before adding new conditional compilation.
 5. **No Silent Frame Drops:** Never suggest code that discards a `Pdu` or raw frame index without either returning it via `SystemBus` or explicitly accounting for it in a telemetry counter.
+
+Please focus on the current state and not on the history in the documentation.

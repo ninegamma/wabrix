@@ -4,7 +4,7 @@ use libbpf_rs::skel::{OpenSkel, SkelBuilder};
 use libbpf_rs::Link;
 use libbpf_rs::MapCore;
 use log::{debug, error, info, trace};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 
@@ -18,9 +18,26 @@ pub fn setup_bpf(
     unique_ifaces: Vec<String>,
     rx_timestamp_ifaces: &std::collections::HashSet<String>,
 ) -> Result<(HashMap<String, Arc<XscrubberSkel<'static>>>, Vec<Link>)> {
+    let (interface_skels, xdp_links, _) =
+        setup_bpf_with_metadata_status(unique_ifaces, rx_timestamp_ifaces)?;
+    Ok((interface_skels, xdp_links))
+}
+
+/// Set up BPF programs and report which interfaces successfully loaded the
+/// hardware RX metadata program.
+#[allow(clippy::type_complexity)]
+pub fn setup_bpf_with_metadata_status(
+    unique_ifaces: Vec<String>,
+    rx_timestamp_ifaces: &std::collections::HashSet<String>,
+) -> Result<(
+    HashMap<String, Arc<XscrubberSkel<'static>>>,
+    Vec<Link>,
+    HashSet<String>,
+)> {
     // Instead of one global skeleton, we store one per interface.
     // Key: Interface Name -> Value: Arc<Skeleton>
     let mut interface_skels: HashMap<String, Arc<XscrubberSkel<'static>>> = HashMap::new();
+    let mut rx_timestamp_available_ifaces = HashSet::new();
 
     // We need to keep the XDP links alive so the program doesn't detach
     let mut xdp_links = Vec::new();
@@ -93,6 +110,10 @@ pub fn setup_bpf(
             }
         };
 
+        if metadata_enabled {
+            rx_timestamp_available_ifaces.insert(iface_name.clone());
+        }
+
         let link_xdp = if metadata_enabled {
             skel.progs.xdp_dispatch.attach_xdp(ifindex as i32)
         } else {
@@ -113,7 +134,11 @@ pub fn setup_bpf(
         interface_skels.insert(iface_name, Arc::new(skel));
     }
 
-    Ok((interface_skels, xdp_links))
+    Ok((
+        interface_skels,
+        xdp_links,
+        rx_timestamp_available_ifaces,
+    ))
 }
 
 /// Explicitly remove all AF_XDP socket entries from the BPF XSKS_MAP for every interface.

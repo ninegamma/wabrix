@@ -959,9 +959,9 @@ impl Node for WasmEngine {
                     Directive::Stop
                 } else {
                     // Move the allocated descriptors into the batch and initialize a
-                    // minimal Ethernet/IPv4-looking header. The timer kind is metadata for
-                    // the plugin: SYN frames are placed first so timeout work cannot consume
-                    // frames reserved for SYN generation when allocation is short.
+                    // minimal Ethernet/IPv4-looking header. The timer kind is a descriptor
+                    // field for the plugin. SYN frames are placed first so timeout work
+                    // cannot consume frames reserved for SYN generation when allocation is short.
                     batch.clear();
                     let allocated_syn_frames = (allocated_plan.allocated_frames as usize)
                         .min(packet_frames_requested as usize);

@@ -515,11 +515,23 @@ async fn main() -> anyhow::Result<()> {
                     .filter(|iface| iface.rx_timestamp)
                     .map(|iface| iface.name.clone())
                     .collect();
-                let (interface_skels, _xdp_links) = wabrix_lib::config::configure_bpf::setup_bpf(
-                    interfaces.clone(),
-                    &rx_timestamp_ifaces,
-                )
-                .context("Failed to setup BPF programs")?;
+                let (interface_skels, _xdp_links, rx_timestamp_available_ifaces) =
+                    wabrix_lib::config::configure_bpf::setup_bpf_with_metadata_status(
+                        interfaces.clone(),
+                        &rx_timestamp_ifaces,
+                    )
+                    .context("Failed to setup BPF programs")?;
+                for iface in &mut current_config.wabrix.ifaces {
+                    if iface.rx_timestamp
+                        && !rx_timestamp_available_ifaces.contains(&iface.name)
+                    {
+                        log::warn!(
+                            "Hardware RX timestamp unavailable on {}; RX metadata will use TSC",
+                            iface.name
+                        );
+                        iface.rx_timestamp = false;
+                    }
+                }
 
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 

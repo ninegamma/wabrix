@@ -10,7 +10,7 @@ use separator::Separatable;
 use spin::Mutex;
 use std::os::fd::{BorrowedFd, RawFd};
 use std::sync::Arc;
-use wabrix_api::MAX_BATCH_SIZE;
+use wabrix_api::{MetadataFieldBinding, MAX_BATCH_SIZE};
 use wabrix_base::common::formatting::PreciseSeparator;
 #[cfg(feature = "profiling")]
 use wabrix_base::frame_registry::get_tsc_frequency;
@@ -73,6 +73,7 @@ unsafe fn append_received_pdus<const RX_METADATA: bool>(
     bus: &SystemBus,
     umem_base: *const u8,
     receive_tsc: u64,
+    rx_timestamp_binding: Option<MetadataFieldBinding>,
 ) -> usize {
     let initial_len = batch.len();
     // SAFETY: The caller guarantees enough unused, allocated slots for every
@@ -107,11 +108,14 @@ unsafe fn append_received_pdus<const RX_METADATA: bool>(
             config.frame_size_log2,
         );
 
-        // Const specialization removes metadata loads and branches entirely
-        // for sockets without RX timestamps. Check this frame's headroom, not
-        // its absolute UMEM offset, before reading bytes preceding the packet.
+        // Const specialization removes the hardware timestamp load for sockets
+        // without RX timestamp collection. Skip it too when no cache field is
+        // bound. Check this frame's headroom before reading bytes before data.
         let hardware_timestamp =
-            if RX_METADATA && desc.addr() & frame_mask >= RX_METADATA_HEADROOM as u64 {
+            if RX_METADATA
+                && rx_timestamp_binding.is_some()
+                && desc.addr() & frame_mask >= RX_METADATA_HEADROOM as u64
+            {
                 // SAFETY: Owner lookup validated the frame. The headroom check
                 // places all eight metadata bytes inside that live UMEM frame;
                 // read_unaligned supports packet offsets without u64 alignment.
@@ -124,8 +128,16 @@ unsafe fn append_received_pdus<const RX_METADATA: bool>(
             } else {
                 0
             };
-        pdu.w.set_rx_timestamp(hardware_timestamp);
-        pdu.w.set_timestamp(receive_tsc);
+        if let Some(binding) = rx_timestamp_binding {
+            // Hardware time is preferred when the driver supplies it. The
+            // receive TSC is captured once for the batch and is the fallback.
+            let timestamp = if hardware_timestamp != 0 {
+                hardware_timestamp
+            } else {
+                receive_tsc
+            };
+            let _ = pdu.w.metadata_cache_mut().set_u64(binding, timestamp);
+        }
 
         // SAFETY: At most one initialized PDU is written per descriptor, so
         // appended stays within the caller-provided capacity. Writing the tail
@@ -638,7 +650,12 @@ impl XSocketRx {
 
 // Implement BatchRx for XSocketRx
 impl BatchRx for XSocketRx {
-    fn receive_into_batch(&mut self, batch: &mut Batch, max_count: usize) -> anyhow::Result<usize> {
+    fn receive_into_batch(
+        &mut self,
+        batch: &mut Batch,
+        max_count: usize,
+        rx_timestamp_binding: Option<MetadataFieldBinding>,
+    ) -> anyhow::Result<usize> {
         #[cfg(feature = "profiling")]
         let mut fill_replenish_attempted = false;
         #[cfg(feature = "profiling")]
@@ -1180,8 +1197,8 @@ impl BatchRx for XSocketRx {
         // A shared receive timestamp per batch avoids one TSC read per descriptor.
         let receive_tsc = read_tsc();
 
-        // Select the metadata policy once per burst, so the common timestamp-
-        // disabled loop performs no per-packet metadata branch or UMEM read.
+        // Select whether to inspect UMEM for a hardware timestamp once per
+        // burst. The receive TSC is the fallback when no hardware value exists.
         let received_descriptors = &self.scratch_descriptors_recv_batch[..rcvd];
         // SAFETY: All consumes were capped at max_to_pull, which fits the
         // batch's remaining capacity. UMEM, owner lookup and bus belong to this
@@ -1196,6 +1213,7 @@ impl BatchRx for XSocketRx {
                     &self.bus,
                     self.umem.as_ptr(),
                     receive_tsc,
+                    rx_timestamp_binding,
                 )
             } else {
                 append_received_pdus::<false>(
@@ -1206,6 +1224,7 @@ impl BatchRx for XSocketRx {
                     &self.bus,
                     self.umem.as_ptr(),
                     receive_tsc,
+                    rx_timestamp_binding,
                 )
             }
         };
@@ -1617,6 +1636,7 @@ mod tests {
                     bus,
                     memory.as_ptr(),
                     1234,
+                    None,
                 )
             };
             assert_eq!(appended, 3);
@@ -1625,8 +1645,6 @@ mod tests {
             for (pdu, desc) in batch.iter().skip(1).zip(&descriptors) {
                 assert_eq!(pdu.to_frame_desc().addr(), desc.addr());
                 assert_eq!(pdu.data_len(), desc.length());
-                assert_eq!(pdu.w.timestamp(), 1234);
-                assert_eq!(pdu.w.rx_timestamp(), 0);
             }
             batch.bulk_drop();
             assert_eq!(bus.bus_senders[0].pop(), Some(FrameToken::new(0, 0)));
@@ -1662,6 +1680,7 @@ mod tests {
                     bus,
                     memory.as_ptr(),
                     0,
+                    None,
                 )
             };
             assert_eq!(appended, 3);
@@ -1680,6 +1699,10 @@ mod tests {
         with_rx_memory(|config, bus, owners, memory| {
             let mut batch = Batch::new();
             let timestamp = 0x0102_0304_0506_0708u64;
+            let binding = MetadataFieldBinding {
+                byte_offset: 0,
+                validity_bit: 0,
+            };
             memory[121..129].copy_from_slice(&timestamp.to_ne_bytes());
             let descriptors = [FrameDesc::new(129).with_length(64)];
             // SAFETY: The descriptor names an owned frame in the live test
@@ -1693,11 +1716,11 @@ mod tests {
                     bus,
                     memory.as_ptr(),
                     4321,
+                    Some(binding),
                 )
             };
             assert_eq!(appended, 1);
-            assert_eq!(batch[0].w.rx_timestamp(), timestamp);
-            assert_eq!(batch[0].w.timestamp(), 4321);
+            assert_eq!(batch[0].w.metadata_cache().get_u64(binding), Some(timestamp));
         });
     }
 
@@ -1709,6 +1732,10 @@ mod tests {
             // An absolute offset above eight is insufficient: this packet has
             // only seven bytes of headroom inside its own frame.
             let descriptors = [FrameDesc::new(2048 + 7).with_length(64)];
+            let binding = MetadataFieldBinding {
+                byte_offset: 0,
+                validity_bit: 0,
+            };
             // SAFETY: The descriptor names a live owned test frame. The helper
             // must reject metadata access because its headroom is too short.
             unsafe {
@@ -1719,18 +1746,23 @@ mod tests {
                     owners,
                     bus,
                     memory.as_ptr(),
-                    0,
+                    4321,
+                    Some(binding),
                 );
             }
             assert_eq!(batch.len(), 1);
-            assert_eq!(batch[0].w.rx_timestamp(), 0);
+            assert_eq!(batch[0].w.metadata_cache().get_u64(binding), Some(4321));
         });
     }
 
     #[test]
-    fn metadata_disabled_leaves_hardware_timestamp_zero() {
+    fn metadata_disabled_uses_tsc_without_reading_hardware_headroom() {
         with_rx_memory(|config, bus, owners, memory| {
             let mut batch = Batch::new();
+            let binding = MetadataFieldBinding {
+                byte_offset: 0,
+                validity_bit: 0,
+            };
             memory[120..128].fill(0xff);
             let descriptors = [FrameDesc::new(128).with_length(64)];
             // SAFETY: One unused batch slot and one owned frame are available;
@@ -1743,10 +1775,11 @@ mod tests {
                     owners,
                     bus,
                     memory.as_ptr(),
-                    0,
+                    4321,
+                    Some(binding),
                 );
             }
-            assert_eq!(batch[0].w.rx_timestamp(), 0);
+            assert_eq!(batch[0].w.metadata_cache().get_u64(binding), Some(4321));
         });
     }
 }

@@ -115,6 +115,7 @@ pub const RETURN_QUEUE_CAPACITY: usize = 65536;
 
 /// Maximum number of distinct UMEM groups supported by fixed UMEM-group-indexed tables.
 pub const MAX_UMEM: usize = 128;
+const _: () = assert!(MAX_UMEM <= u8::MAX as usize + 1);
 
 /// Per-UMEM partition data within a worker's registry.
 /// `free_stash` holds UMEM group and UMEM-local frame-index pairs.

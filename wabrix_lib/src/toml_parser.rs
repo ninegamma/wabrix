@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 use ts_rs::TS;
 use wabrix_api::helpers::parse_suffixed_number;
-use wabrix_api::MetadataFieldBinding;
+use wabrix_api::{MetadataFieldBinding, METADATA_CACHE_PAYLOAD_SIZE};
 use wabrix_base::frame_registry::MAX_UMEM;
 use wabrix_base::node_instance_id::NodeInstanceId;
 use wabrix_base::RuntimeUmemConfig;
@@ -847,12 +847,13 @@ impl WabricksConfig {
 
                         let field_bytes = metadata_use.field_type.byte_width();
                         let end = payload_bytes + field_bytes;
-                        if end > 16 {
+                        if end > METADATA_CACHE_PAYLOAD_SIZE {
                             return Err(anyhow!(
-                                "Pipeline '{}': metadata field '{}' needs {} payload bytes, exceeding the 16-byte PduCore cache",
+                                "Pipeline '{}': metadata field '{}' needs {} payload bytes, exceeding the {}-byte PduCore cache",
                                 pipeline.name,
                                 metadata_use.key,
-                                end
+                                end,
+                                METADATA_CACHE_PAYLOAD_SIZE
                             ));
                         }
 
@@ -1439,22 +1440,8 @@ impl WabricksConfig {
                             metadata_readers.insert(metadata_use.key);
                         }
                         MetadataAccess::Write => {
-                            if node.node_type == "BatchRxNode" {
-                                let interface_name =
-                                    node.args.get("interface").map(String::as_str);
-                                let rx_timestamp_enabled = interface_name
-                                    .and_then(|name| {
-                                        section.ifaces.iter().find(|iface| iface.name == name)
-                                    })
-                                    .is_some_and(|iface| iface.rx_timestamp);
-                                if !rx_timestamp_enabled {
-                                    return Err(anyhow!(
-                                        "Pipeline '{}': BatchRxNode '{}' selects RX timestamp metadata, but its interface has RX timestamp collection disabled",
-                                        pipeline.name,
-                                        node.id
-                                    ));
-                                }
-                            }
+                            // BatchRxNode can publish its receive TSC when
+                            // hardware RX timestamp collection is unavailable.
                             metadata_writers.insert(metadata_use.key);
                         }
                         MetadataAccess::ReadWrite => {

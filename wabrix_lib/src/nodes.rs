@@ -163,21 +163,13 @@ impl Node for BatchRxNode {
         batch.clear();
 
         // 2. Pull from hardware/socket
-        let result = match self.rx_source.receive_into_batch(batch, self.batch_size) {
+        let result = match self.rx_source.receive_into_batch(
+            batch,
+            self.batch_size,
+            self.rx_timestamp_binding,
+        ) {
             Ok(count) => {
                 if count > 0 {
-                    if let Some(binding) = self.rx_timestamp_binding {
-                        for pdu in batch.iter_mut() {
-                            let timestamp = pdu.w.rx_timestamp();
-                            if timestamp != 0 {
-                                // The binding was validated during TOML parsing. This
-                                // allocation-free write publishes the RX timestamp to
-                                // downstream nodes through the shared PduCore cache.
-                                let _ = pdu.w.metadata_cache_mut().set_u64(binding, timestamp);
-                            }
-                        }
-                    }
-
                     // trace!("Source {}: received {} packets", self.id, count);
                     self.received_packets += count as u64;
 

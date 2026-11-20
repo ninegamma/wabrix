@@ -19,21 +19,27 @@ pub mod xscrubber_skel {
 pub use crate::pipeline::{spawn_worker_pipelines, PipelineFactory, PipelineRunner, PipelineStats};
 pub(crate) use crate::system_builder::XSocketRegistry;
 pub use wabrix_base::interface::batch::Batch;
+use wabrix_api::MetadataFieldBinding;
 pub(crate) use xsocket::XSocket;
 
 /// Trait for any node that acts as a packet source (ingress) in the DAG.
 pub trait BatchRx {
-    /// Attempts to pull a burst of packets from the source and populate the provided batch.
+    /// Pulls a burst of packets into the batch and writes the selected RX
+    /// timestamp to the bound metadata field when one is configured.
     ///
     /// # Arguments
     /// * `batch` - A mutable reference to a Batch to be filled.
     ///   The batch should be cleared before calling this if you want a fresh burst.
     /// * `max_count` - Maximum number of packets to receive in this batch.
+    /// * `rx_timestamp_binding` - Optional cache binding for the selected RX timestamp.
     ///
-    /// # Returns
-    /// * `usize` - The number of packets successfully added to the batch.
-    /// * `anyhow::Result<()>` - Error context if the hardware/socket access fails.
-    fn receive_into_batch(&mut self, batch: &mut Batch, max_count: usize) -> anyhow::Result<usize>;
+    /// Returns the number of packets added, or an error if the RX source fails.
+    fn receive_into_batch(
+        &mut self,
+        batch: &mut Batch,
+        max_count: usize,
+        rx_timestamp_binding: Option<MetadataFieldBinding>,
+    ) -> anyhow::Result<usize>;
 
     /// replenish the fill queue, needed e.g. for warmup at thread start
     fn replenish(&mut self, requested_count: usize) -> anyhow::Result<()>;

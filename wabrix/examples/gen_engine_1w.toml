@@ -57,7 +57,7 @@ src_ip = "10.10.10.222"
 
 [pipelines.nodes.hot_node_data]
 generation_limit = "1000M"
-generation_rate = "10000K"
+generation_rate = "9000K"
 
 [[pipelines.nodes]]
 id = "tx_f0np0"
@@ -91,7 +91,7 @@ id = "rx_f1np1"
 type = "BatchRxNode"
 routes = ["rx_parser"]
 queues = [0]
-args= { interface = "enp2s0f1np1", batch_size = "768" }
+args= { interface = "enp2s0f1np1", batch_size = "768", rx_timestamp = "cache_preferred"  }
 hot_args= {}
 
 [[pipelines.nodes]]
@@ -108,7 +108,7 @@ routes = ["drop", "drop"]
 #routes = ["tx_f1np1", "drop"]
 # Node-level state override
 desired_state = "Running"
-args= { umem = "1" }
+args= { umem = "1", rx_timestamp = "cache_preferred" }
 
 hot_args= { wasm_file_path = "$HOME/wabrix_prj/wabrix_plugins/target/wasm32-wasip2/release/inspector_engine.wasm" }
 #hot_args= { wasm_file_path = "$HOME/wabrix_prj/wabrix_plugins/target/wasm32-wasip2/release/inspector_engine_new.wasm" }
