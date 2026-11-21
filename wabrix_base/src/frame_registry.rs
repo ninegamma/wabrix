@@ -416,6 +416,24 @@ impl FrameRegistry {
         }
     }
 
+    /// Whether any worker-owned UMEM partition is below its free-frame reserve.
+    /// Each reserve is one quarter of that partition's frames, rounded up and
+    /// capped at 8192; empty partitions do not trigger reclamation.
+    #[inline]
+    pub fn has_low_free_frames(&self) -> bool {
+        // Scale the reserve to the actual worker-owned pool so small partitions
+        // do not force a cross-thread queue probe on every receive call. Check
+        // each group independently: frames in another UMEM cannot refill it.
+        self.active_umem_ids.iter().any(|&umem_id| {
+            self.registry_map[umem_id]
+                .as_ref()
+                .is_some_and(|partition| {
+                    let reserve = partition.refcounts.len().div_ceil(4).min(8192);
+                    partition.free_stash.len() < reserve
+                })
+        })
+    }
+
     /// Get total number of free frames across all UMEM partitions
     pub fn total_free_frames(&self) -> usize {
         self.active_umem_ids
@@ -612,6 +630,114 @@ impl FrameRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn registry_with_frame_counts(frame_counts: &[u32]) -> FrameRegistry {
+        let queue = Arc::new(ArrayQueue::new(8));
+        let partitions: Vec<_> = frame_counts
+            .iter()
+            .enumerate()
+            .map(|(umem_group_id, &frame_count)| UmemPartition {
+                partition_id: umem_group_id,
+                worker_id: 0,
+                umem_group_id,
+                start_idx: 0,
+                end_idx: frame_count,
+                local_start: 0,
+                local_end: frame_count,
+            })
+            .collect();
+        let configs = frame_counts
+            .iter()
+            .enumerate()
+            .map(|(group_id, &frame_count)| {
+                Some(Arc::new(RuntimeUmemConfig {
+                    group_id,
+                    frame_size: 2048,
+                    frame_size_log2: 11,
+                    frame_count,
+                    head_room: 128,
+                    fq_size: 1,
+                    cq_size: 1,
+                    group_start_frame_idx: 0,
+                    partitions: 1,
+                }))
+            })
+            .collect();
+        let bus = Arc::new(SystemBus {
+            bus_senders: vec![queue.clone()],
+            partition_directory: SystemBus::partition_directory(&partitions).unwrap(),
+            frame_partition_maps: SystemBus::frame_partition_maps(
+                &partitions,
+                frame_counts,
+                &vec![1; frame_counts.len()],
+            )
+            .unwrap(),
+            umem_addr: [None; MAX_UMEM],
+        });
+        FrameRegistry::new(
+            0,
+            partitions
+                .into_iter()
+                .map(|partition| (partition.umem_group_id, partition))
+                .collect(),
+            queue,
+            bus,
+            configs,
+        )
+    }
+
+    #[test]
+    fn reclaim_reserve_scales_to_the_worker_pool_and_recovers_after_returns() {
+        for (frame_count, reserve) in [
+            (1, 1),
+            (4, 1),
+            (5, 2),
+            (1024, 256),
+            (4096, 1024),
+            (8192, 2048),
+            (32768, 8192),
+            (65536, 8192),
+        ] {
+            let mut registry = registry_with_frame_counts(&[frame_count]);
+            assert!(!registry.has_low_free_frames());
+
+            let mut held = vec![FrameToken::new(0, 0); (frame_count - reserve) as usize];
+            assert_eq!(registry.allocate_batch_into(0, &mut held), held.len());
+            assert_eq!(registry.total_free_frames(), reserve as usize);
+            assert!(!registry.has_low_free_frames());
+
+            let mut last = [FrameToken::new(0, 0); 1];
+            assert_eq!(registry.allocate_batch_into(0, &mut last), 1);
+            assert!(registry.has_low_free_frames());
+
+            registry.return_queue.push(last[0]).unwrap();
+            registry.process_returns();
+            assert!(!registry.has_low_free_frames());
+            for token in held {
+                registry.release_local(token);
+            }
+            assert_eq!(registry.total_free_frames(), frame_count as usize);
+        }
+    }
+
+    #[test]
+    fn reclaim_detects_a_depleted_partition_despite_a_large_total_reserve() {
+        let mut registry = registry_with_frame_counts(&[65536, 1024]);
+        let mut held = [FrameToken::new(0, 0); 769];
+        assert_eq!(registry.allocate_batch_into(1, &mut held), held.len());
+        assert!(registry.total_free_frames() > 8192);
+        assert!(registry.has_low_free_frames());
+
+        for token in held {
+            registry.release_local(token);
+        }
+        assert!(!registry.has_low_free_frames());
+    }
+
+    #[test]
+    fn reclaim_ignores_workers_without_partitions() {
+        assert!(!registry_with_frame_counts(&[]).has_low_free_frames());
+    }
 
     #[test]
     fn frame_token_command_bit_preserves_identity_and_size() {

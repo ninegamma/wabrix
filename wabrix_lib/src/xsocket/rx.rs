@@ -10,7 +10,9 @@ use separator::Separatable;
 use spin::Mutex;
 use std::os::fd::{BorrowedFd, RawFd};
 use std::sync::Arc;
-use wabrix_api::{MetadataFieldBinding, MAX_BATCH_SIZE};
+use wabrix_api::{MetadataU64Binding, MAX_BATCH_SIZE};
+#[cfg(test)]
+use wabrix_api::MetadataOffsetU64;
 use wabrix_base::common::formatting::PreciseSeparator;
 #[cfg(feature = "profiling")]
 use wabrix_base::frame_registry::get_tsc_frequency;
@@ -72,8 +74,7 @@ unsafe fn append_received_pdus<const RX_METADATA: bool>(
     owners: &FrameOwnerLookup,
     bus: &SystemBus,
     umem_base: *const u8,
-    receive_tsc: u64,
-    rx_timestamp_binding: Option<MetadataFieldBinding>,
+    rx_timestamp: Option<(MetadataU64Binding, u64)>,
 ) -> usize {
     let initial_len = batch.len();
     // SAFETY: The caller guarantees enough unused, allocated slots for every
@@ -111,24 +112,23 @@ unsafe fn append_received_pdus<const RX_METADATA: bool>(
         // Const specialization removes the hardware timestamp load for sockets
         // without RX timestamp collection. Skip it too when no cache field is
         // bound. Check this frame's headroom before reading bytes before data.
-        let hardware_timestamp =
-            if RX_METADATA
-                && rx_timestamp_binding.is_some()
-                && desc.addr() & frame_mask >= RX_METADATA_HEADROOM as u64
-            {
-                // SAFETY: Owner lookup validated the frame. The headroom check
-                // places all eight metadata bytes inside that live UMEM frame;
-                // read_unaligned supports packet offsets without u64 alignment.
-                unsafe {
-                    umem_base
-                        .add(desc.addr() as usize - RX_METADATA_HEADROOM)
-                        .cast::<u64>()
-                        .read_unaligned()
-                }
-            } else {
-                0
-            };
-        if let Some(binding) = rx_timestamp_binding {
+        let hardware_timestamp = if RX_METADATA
+            && rx_timestamp.is_some()
+            && desc.addr() & frame_mask >= RX_METADATA_HEADROOM as u64
+        {
+            // SAFETY: Owner lookup validated the frame. The headroom check
+            // places all eight metadata bytes inside that live UMEM frame;
+            // read_unaligned supports packet offsets without u64 alignment.
+            unsafe {
+                umem_base
+                    .add(desc.addr() as usize - RX_METADATA_HEADROOM)
+                    .cast::<u64>()
+                    .read_unaligned()
+            }
+        } else {
+            0
+        };
+        if let Some((binding, receive_tsc)) = rx_timestamp {
             // Hardware time is preferred when the driver supplies it. The
             // receive TSC is captured once for the batch and is the fallback.
             let timestamp = if hardware_timestamp != 0 {
@@ -654,7 +654,7 @@ impl BatchRx for XSocketRx {
         &mut self,
         batch: &mut Batch,
         max_count: usize,
-        rx_timestamp_binding: Option<MetadataFieldBinding>,
+        rx_timestamp_binding: Option<MetadataU64Binding>,
     ) -> anyhow::Result<usize> {
         #[cfg(feature = "profiling")]
         let mut fill_replenish_attempted = false;
@@ -688,15 +688,20 @@ impl BatchRx for XSocketRx {
         // immediately when the worker is dangerously low on free frames.
         // SAFETY: TLS points to this worker's live registry. Keep this borrow
         // scoped to the query: replenishment below borrows the same registry.
-        let total_free_frames = unsafe { (*frame_registry_ptr).total_free_frames() };
-        let low_free_frames = total_free_frames < 8192;
+        let low_free_frames = unsafe { (*frame_registry_ptr).has_low_free_frames() };
         if self.receive_calls.is_multiple_of(256) || low_free_frames {
             if low_free_frames
                 && self
                     .receive_calls
                     .is_multiple_of(RX_DIAGNOSTIC_LOG_INTERVAL)
             {
-                log::warn!("total_free_frames is too low: {}", total_free_frames);
+                // SAFETY: This read-only query uses this worker's live TLS
+                // registry, after the preceding reserve check's borrow ended.
+                let total_free_frames = unsafe { (*frame_registry_ptr).total_free_frames() };
+                log::warn!(
+                    "UMEM partition frame reserve is low: {} free frames across the worker",
+                    total_free_frames
+                );
             }
             // SAFETY: This worker exclusively accesses its TLS registry, and
             // the preceding query's borrow has ended before mutating it.
@@ -1194,8 +1199,9 @@ impl BatchRx for XSocketRx {
         let t3_for_stage4 = read_tsc();
 
         // 6. Process the received packets
-        // A shared receive timestamp per batch avoids one TSC read per descriptor.
-        let receive_tsc = read_tsc();
+        // Read the shared fallback timestamp only when a cache field uses it,
+        // saving one TSC instruction per nonempty batch without a binding.
+        let rx_timestamp = rx_timestamp_binding.map(|binding| (binding, read_tsc()));
 
         // Select whether to inspect UMEM for a hardware timestamp once per
         // burst. The receive TSC is the fallback when no hardware value exists.
@@ -1212,8 +1218,7 @@ impl BatchRx for XSocketRx {
                     &self.frame_owner_lookup,
                     &self.bus,
                     self.umem.as_ptr(),
-                    receive_tsc,
-                    rx_timestamp_binding,
+                    rx_timestamp,
                 )
             } else {
                 append_received_pdus::<false>(
@@ -1223,8 +1228,7 @@ impl BatchRx for XSocketRx {
                     &self.frame_owner_lookup,
                     &self.bus,
                     self.umem.as_ptr(),
-                    receive_tsc,
-                    rx_timestamp_binding,
+                    rx_timestamp,
                 )
             }
         };
@@ -1562,6 +1566,7 @@ mod tests {
     use crossbeam_queue::ArrayQueue;
     use wabrix_base::frame_registry::{FrameToken, MAX_UMEM};
     use wabrix_base::UmemPartition;
+    use wabrix_api::ValidityBit;
 
     fn with_rx_memory(
         test: impl FnOnce(&RuntimeUmemConfig, &SystemBus, &FrameOwnerLookup, &mut [u8]),
@@ -1635,7 +1640,6 @@ mod tests {
                     owners,
                     bus,
                     memory.as_ptr(),
-                    1234,
                     None,
                 )
             };
@@ -1679,7 +1683,6 @@ mod tests {
                     owners,
                     bus,
                     memory.as_ptr(),
-                    0,
                     None,
                 )
             };
@@ -1699,9 +1702,9 @@ mod tests {
         with_rx_memory(|config, bus, owners, memory| {
             let mut batch = Batch::new();
             let timestamp = 0x0102_0304_0506_0708u64;
-            let binding = MetadataFieldBinding {
-                byte_offset: 0,
-                validity_bit: 0,
+            let binding = MetadataU64Binding {
+                byte_offset: MetadataOffsetU64::try_from(2).unwrap(),
+                validity_bit: ValidityBit::B0,
             };
             memory[121..129].copy_from_slice(&timestamp.to_ne_bytes());
             let descriptors = [FrameDesc::new(129).with_length(64)];
@@ -1715,12 +1718,14 @@ mod tests {
                     owners,
                     bus,
                     memory.as_ptr(),
-                    4321,
-                    Some(binding),
+                    Some((binding, 4321)),
                 )
             };
             assert_eq!(appended, 1);
-            assert_eq!(batch[0].w.metadata_cache().get_u64(binding), Some(timestamp));
+            assert_eq!(
+                batch[0].w.metadata_cache().get_u64(binding),
+                Some(timestamp)
+            );
         });
     }
 
@@ -1732,9 +1737,9 @@ mod tests {
             // An absolute offset above eight is insufficient: this packet has
             // only seven bytes of headroom inside its own frame.
             let descriptors = [FrameDesc::new(2048 + 7).with_length(64)];
-            let binding = MetadataFieldBinding {
-                byte_offset: 0,
-                validity_bit: 0,
+            let binding = MetadataU64Binding {
+                byte_offset: MetadataOffsetU64::try_from(2).unwrap(),
+                validity_bit: ValidityBit::B0,
             };
             // SAFETY: The descriptor names a live owned test frame. The helper
             // must reject metadata access because its headroom is too short.
@@ -1746,8 +1751,7 @@ mod tests {
                     owners,
                     bus,
                     memory.as_ptr(),
-                    4321,
-                    Some(binding),
+                    Some((binding, 4321)),
                 );
             }
             assert_eq!(batch.len(), 1);
@@ -1759,9 +1763,9 @@ mod tests {
     fn metadata_disabled_uses_tsc_without_reading_hardware_headroom() {
         with_rx_memory(|config, bus, owners, memory| {
             let mut batch = Batch::new();
-            let binding = MetadataFieldBinding {
-                byte_offset: 0,
-                validity_bit: 0,
+            let binding = MetadataU64Binding {
+                byte_offset: MetadataOffsetU64::try_from(2).unwrap(),
+                validity_bit: ValidityBit::B0,
             };
             memory[120..128].fill(0xff);
             let descriptors = [FrameDesc::new(128).with_length(64)];
@@ -1775,8 +1779,7 @@ mod tests {
                     owners,
                     bus,
                     memory.as_ptr(),
-                    4321,
-                    Some(binding),
+                    Some((binding, 4321)),
                 );
             }
             assert_eq!(batch[0].w.metadata_cache().get_u64(binding), Some(4321));

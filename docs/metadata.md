@@ -23,21 +23,31 @@ The four one-byte fields before the cache are `umem_group_id` at offset 32,
 current UMEM group limit is 128, so all valid group IDs fit in `u8`. `timer_kind`
 is separate from the metadata cache and cannot be overwritten by a cache write.
 
-Fields are packed consecutively in the order their keys are first encountered
-while Wabrix walks the nodes in a pipeline. There is no padding between fields.
 Each distinct key gets one payload range and one validity bit; later nodes that
-use the same key share that binding. Multi-byte values are encoded little
-endian. Supported field types are `u8`, `u16`, `u32`, and `u64`.
+use the same key share that binding. Validity bits follow first-use order as
+Wabrix walks the pipeline. Payload fields are allocated backward from the end
+of the payload, in descending type width (`u64`, `u32`, `u16`, `u8`). Each
+field's start address is aligned to its type width, using the payload's actual
+address in `PduCore`; alignment padding is included in capacity checks. Values
+use little-endian encoding. Supported field types are `u8`, `u16`, `u32`, and
+`u64`.
 
 The current limits are 16 distinct keys per pipeline and 18 total payload
 bytes. A configuration that exceeds either limit is rejected while loading.
 There is no automatic spillover or alternate placement: fields must fit in the
 PduCore cache.
 
-The cache accessors check the binding's payload range and validity-bit range.
-Writing a field stores its bytes and sets the corresponding validity bit.
-Reading returns `None` if the bit is clear, so a valid zero value remains
-distinguishable from an unset field.
+Rust represents offsets with width-specific types. `MetadataOffsetU8` accepts
+payload offsets 0–17, `MetadataOffsetU16` accepts even offsets from 0 to 16 
+`MetadataOffsetU32` accepts 2, 6, 10, or 14, and `MetadataOffsetU64` accepts 2
+or 10. The multi-byte positions account for the payload's PduCore offset of 38,
+so each field starts at an address aligned to its width. Config parsing and Wasm
+plugin initialization validate offsets once; packet accessors receive a typed
+binding and do not repeat payload-range checks. Aligned multi-byte bindings use
+`zerocopy` views, with a byte-based fallback when a cache is accessed outside
+its normal PduCore alignment. Writing a field stores its bytes and sets the
+corresponding validity bit. Reading returns `None` if the bit is clear, so a
+valid zero value remains distinguishable from an unset field.
 
 ## TOML declarations
 
@@ -123,13 +133,19 @@ wabrix.metadata.<key> = "<type>:<byte_offset>:<validity_bit>"
 
 The value describes the field's type, byte offset within the 18-byte payload,
 and bit index in the 16-bit validity mask. For the current `g1w_meta.toml`
-layout, the `rx-timestamp` binding is `u64:0:0` and the `bucket` binding is
-`u8:8:1`. These positions follow from the fields first encountered in that
-pipeline; adding or reordering fields can change later bindings.
+layout, the `rx-timestamp` binding is `u64:10:0` and the `bucket` binding is
+`u8:9:1`. The timestamp starts at PduCore offset 48, which is 8-byte aligned.
+Validity bits follow first-use order, while payload offsets follow the aligned
+size-based layout. The numeric validity index is converted to the closed Rust
+`ValidityBit` enum when each binding is created; values outside 0–15 are
+rejected during configuration or plugin initialization. Adding fields can
+move existing payload bindings.
 
 The binding is a location descriptor, not the metadata value or its current
-validity. A Wasm plugin parses it during `init_data`, then uses the typed packet
-API. For example:
+validity. A Wasm plugin parses it during `init_data`; the type-specific parser
+rejects offsets that exceed the payload or violate the alignment rule, then
+creates a width-specific binding. The plugin uses that typed binding with the
+packet API. For example:
 
 ```rust
 let value = packet.metadata_u8(bucket_binding); // Option<u8>
@@ -144,18 +160,34 @@ read or write using its binding.
 
 ## PduCore metadata storage
 
-`PduCore.metadata` is a `PduMetadata` struct containing only the generic
-`PduMetadataCache`, with a 16-bit validity mask followed by 18 payload bytes.
-The cache is 20 bytes at PduCore offset 36. `PduCore` is 56 bytes, and
-`SharedPdu` is 64 bytes. Timer kind is stored separately in `PduCore`.
+`PduCore.metadata` is the `PduMetadataCache` directly: a 16-bit validity mask
+followed by 18 payload bytes, for 20 bytes total at PduCore offset 36.
+`PduCore` is 56 bytes, and `SharedPdu` is 64 bytes. Timer kind is stored
+separately in `PduCore`.
 
-The built-in `rx-timestamp` value occupies payload bytes 0–7 according to its
-assigned binding. Other configured fields are packed after it and share the
-remaining 10 payload bytes in declaration order. Rust and C expose the same
-cache-only layout and assert its size and offsets.
+The built-in `rx-timestamp` value in `g1w_meta.toml` occupies payload bytes
+10–17, aligned at PduCore offset 48. The `bucket` byte occupies payload offset
+9. Rust and C expose the same cache-only layout and assert its size and
+payload offset.
 
 RX timestamps are read and written through the configured metadata binding and
 the typed `metadata_u64` packet methods.
+
+## RX timestamp write path
+
+BatchRx writes the timestamp through the generic `u64` metadata setter. The
+payload is an 18-byte array in Rust and C, and the validity mask remains at the
+same offset. Rust layout assertions retain the payload, PduCore, and
+`SharedPdu` size and offset checks.
+
+There is no build feature or alternate cache layout. Build the host and Wasm
+components normally from the shared parent directory containing `wabrix/` and
+`wabrix_plugins/`:
+
+```bash
+(cd wabrix && cargo build --release --features wasm)
+(cd wabrix_plugins && cargo build --release --workspace --target wasm32-wasip2)
+```
 
 ## Implementation references
 
@@ -163,7 +195,7 @@ the typed `metadata_u64` packet methods.
   `wabrix_lib/src/toml_parser.rs`
 - Built-in `rx_timestamp` node contract and RX cache write:
   `wabrix_lib/src/nodes.rs` and `wabrix_lib/src/xsocket/rx.rs`
-- Typed cache representation and packet accessors in the sibling SDK:
+- Cache representation and packet accessors in the sibling SDK:
   `wabrix_api/src/shared_memory.rs` and `wabrix_api/src/packet.rs`
 - Wasm `bucket` writer and `U8Counter` reader in the sibling plugins workspace:
   `wabrix_plugins/plugins/inspector_engine/src/lib.rs` and

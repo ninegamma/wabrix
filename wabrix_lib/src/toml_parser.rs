@@ -14,7 +14,12 @@ use std::path::Path;
 use std::sync::Arc;
 use ts_rs::TS;
 use wabrix_api::helpers::parse_suffixed_number;
-use wabrix_api::{MetadataFieldBinding, METADATA_CACHE_PAYLOAD_SIZE};
+use wabrix_api::{
+    MetadataFieldBinding, MetadataOffsetU16, MetadataOffsetU32, MetadataOffsetU64,
+    MetadataOffsetU8, MetadataU16Binding, MetadataU32Binding, MetadataU64Binding,
+    MetadataU8Binding, ValidityBit, METADATA_CACHE_PAYLOAD_OFFSET_IN_PDU_CORE,
+    METADATA_CACHE_PAYLOAD_SIZE,
+};
 use wabrix_base::frame_registry::MAX_UMEM;
 use wabrix_base::node_instance_id::NodeInstanceId;
 use wabrix_base::RuntimeUmemConfig;
@@ -726,17 +731,18 @@ impl NodeConfig {
                 format!(
                     "{}:{}:{}",
                     field.field_type.as_str(),
-                    field.binding.byte_offset,
-                    field.binding.validity_bit
+                    field.binding.byte_offset(),
+                    field.binding.validity_bit().index()
                 ),
             );
         }
     }
 
-    pub(crate) fn metadata_binding(&self, key: &str) -> Option<MetadataFieldBinding> {
-        self.metadata_bindings
-            .get(key)
-            .map(|field| field.binding)
+    pub(crate) fn metadata_binding(&self, key: &str) -> Option<MetadataU64Binding> {
+        match self.metadata_bindings.get(key)?.binding {
+            MetadataFieldBinding::U64(binding) => Some(binding),
+            _ => None,
+        }
     }
 
     /// Resolve an argument which may be specified once per pipeline worker.
@@ -821,57 +827,165 @@ impl WabricksConfig {
 
     fn assign_metadata_bindings(&mut self) -> Result<()> {
         for pipeline in &mut self.pipelines {
-            let mut bindings: HashMap<String, BoundMetadataField> = HashMap::new();
-            let mut payload_bytes = 0usize;
-            let mut validity_bits = 0usize;
+            let mut fields = Vec::<MetadataUse>::new();
+            let mut field_indexes = HashMap::<String, usize>::new();
+            let mut node_metadata_keys = Vec::with_capacity(pipeline.nodes.len());
 
             for node in &mut pipeline.nodes {
                 node.metadata_bindings.clear();
-                for metadata_use in metadata_uses_for_node(node)? {
-                    let bound_field = if let Some(bound_field) = bindings.get(&metadata_use.key) {
-                        if bound_field.field_type != metadata_use.field_type {
+                let metadata_uses = metadata_uses_for_node(node)?;
+                let mut node_keys = Vec::with_capacity(metadata_uses.len());
+                for metadata_use in metadata_uses {
+                    node_keys.push(metadata_use.key.clone());
+                    if let Some(&field_index) = field_indexes.get(&metadata_use.key) {
+                        if fields[field_index].field_type != metadata_use.field_type {
                             return Err(anyhow!(
                                 "Pipeline '{}': metadata key '{}' has conflicting types",
                                 pipeline.name,
                                 metadata_use.key
                             ));
                         }
-                        *bound_field
                     } else {
-                        if validity_bits == 16 {
+                        if fields.len() == 16 {
                             return Err(anyhow!(
                                 "Pipeline '{}': metadata declares more than 16 distinct fields; PduCore has a 16-bit validity mask",
                                 pipeline.name
                             ));
                         }
 
-                        let field_bytes = metadata_use.field_type.byte_width();
-                        let end = payload_bytes + field_bytes;
-                        if end > METADATA_CACHE_PAYLOAD_SIZE {
-                            return Err(anyhow!(
-                                "Pipeline '{}': metadata field '{}' needs {} payload bytes, exceeding the {}-byte PduCore cache",
+                        let field_index = fields.len();
+                        field_indexes.insert(metadata_use.key.clone(), field_index);
+                        fields.push(metadata_use.clone());
+                    }
+                }
+                node_metadata_keys.push(node_keys);
+            }
+
+            // Assign payload space from the end so larger typed values occupy
+            // the aligned suffix. Reverse the stable ascending order to place
+            // u64, u32, u16, then u8 fields while retaining first-seen order
+            // within each type.
+            let mut placement_order: Vec<usize> = (0..fields.len()).collect();
+            placement_order.sort_by_key(|&index| fields[index].field_type.byte_width());
+
+            let payload_base = METADATA_CACHE_PAYLOAD_OFFSET_IN_PDU_CORE;
+            let mut payload_cursor = METADATA_CACHE_PAYLOAD_SIZE;
+            let mut bindings = HashMap::<String, BoundMetadataField>::with_capacity(fields.len());
+            for field_index in placement_order.into_iter().rev() {
+                let metadata_use = &fields[field_index];
+                let field_bytes = metadata_use.field_type.byte_width();
+                let Some(candidate_start) = payload_cursor.checked_sub(field_bytes) else {
+                    return Err(anyhow!(
+                        "Pipeline '{}': metadata field '{}' ({}) cannot fit in the {}-byte PduCore cache",
+                        pipeline.name,
+                        metadata_use.key,
+                        metadata_use.field_type.as_str(),
+                        METADATA_CACHE_PAYLOAD_SIZE
+                    ));
+                };
+                let candidate_address = payload_base + candidate_start;
+                let aligned_address = candidate_address - candidate_address % field_bytes;
+                let Some(byte_offset) = aligned_address.checked_sub(payload_base) else {
+                    return Err(anyhow!(
+                        "Pipeline '{}': metadata field '{}' ({}) cannot be aligned within the {}-byte PduCore cache",
+                        pipeline.name,
+                        metadata_use.key,
+                        metadata_use.field_type.as_str(),
+                        METADATA_CACHE_PAYLOAD_SIZE
+                    ));
+                };
+                let field_end = byte_offset + field_bytes;
+                if field_end > payload_cursor || field_end > METADATA_CACHE_PAYLOAD_SIZE {
+                    return Err(anyhow!(
+                        "Pipeline '{}': metadata field '{}' ({}) cannot be aligned within the {}-byte PduCore cache",
+                        pipeline.name,
+                        metadata_use.key,
+                        metadata_use.field_type.as_str(),
+                        METADATA_CACHE_PAYLOAD_SIZE
+                    ));
+                }
+
+                let validity_bit = u8::try_from(field_index)
+                    .ok()
+                    .and_then(|index| ValidityBit::try_from(index).ok())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "Pipeline '{}': metadata field '{}' has validity index {} outside 0..16",
+                            pipeline.name,
+                            metadata_use.key,
+                            field_index
+                        )
+                    })?;
+
+                let byte_offset = u8::try_from(byte_offset).map_err(|_| {
+                    anyhow!(
+                        "Pipeline '{}': metadata field '{}' offset {} exceeds the binding format",
+                        pipeline.name,
+                        metadata_use.key,
+                        byte_offset
+                    )
+                })?;
+                let typed_binding = match metadata_use.field_type {
+                    MetadataFieldType::U8 => MetadataFieldBinding::U8(MetadataU8Binding {
+                        byte_offset: MetadataOffsetU8::try_from(byte_offset).map_err(|_| {
+                            anyhow!(
+                                "Pipeline '{}': metadata field '{}' (u8) has invalid byte offset {}",
                                 pipeline.name,
                                 metadata_use.key,
-                                end,
-                                METADATA_CACHE_PAYLOAD_SIZE
-                            ));
-                        }
+                                byte_offset
+                            )
+                        })?,
+                        validity_bit,
+                    }),
+                    MetadataFieldType::U16 => MetadataFieldBinding::U16(MetadataU16Binding {
+                        byte_offset: MetadataOffsetU16::try_from(byte_offset).map_err(|_| {
+                            anyhow!(
+                                "Pipeline '{}': metadata field '{}' (u16) has invalid or unaligned byte offset {}",
+                                pipeline.name,
+                                metadata_use.key,
+                                byte_offset
+                            )
+                        })?,
+                        validity_bit,
+                    }),
+                    MetadataFieldType::U32 => MetadataFieldBinding::U32(MetadataU32Binding {
+                        byte_offset: MetadataOffsetU32::try_from(byte_offset).map_err(|_| {
+                            anyhow!(
+                                "Pipeline '{}': metadata field '{}' (u32) has invalid or unaligned byte offset {}",
+                                pipeline.name,
+                                metadata_use.key,
+                                byte_offset
+                            )
+                        })?,
+                        validity_bit,
+                    }),
+                    MetadataFieldType::U64 => MetadataFieldBinding::U64(MetadataU64Binding {
+                        byte_offset: MetadataOffsetU64::try_from(byte_offset).map_err(|_| {
+                            anyhow!(
+                                "Pipeline '{}': metadata field '{}' (u64) has invalid or unaligned byte offset {}",
+                                pipeline.name,
+                                metadata_use.key,
+                                byte_offset
+                            )
+                        })?,
+                        validity_bit,
+                    }),
+                };
 
-                        let bound_field = BoundMetadataField {
-                            field_type: metadata_use.field_type,
-                            binding: MetadataFieldBinding {
-                                byte_offset: payload_bytes as u8,
-                                validity_bit: validity_bits as u8,
-                            },
-                        };
-                        bindings.insert(metadata_use.key.clone(), bound_field);
-                        payload_bytes = end;
-                        validity_bits += 1;
-                        bound_field
-                    };
+                bindings.insert(
+                    metadata_use.key.clone(),
+                    BoundMetadataField {
+                        field_type: metadata_use.field_type,
+                        binding: typed_binding,
+                    },
+                );
+                payload_cursor = usize::from(byte_offset);
+            }
 
-                    node.metadata_bindings
-                        .insert(metadata_use.key, bound_field);
+            for (node, metadata_keys) in pipeline.nodes.iter_mut().zip(node_metadata_keys) {
+                for key in metadata_keys {
+                    let bound_field = *bindings.get(&key).expect("metadata field was collected");
+                    node.metadata_bindings.insert(key, bound_field);
                 }
             }
         }
@@ -1431,8 +1545,7 @@ impl WabricksConfig {
                             ));
                         }
                     } else {
-                        metadata_types
-                            .insert(metadata_use.key.clone(), metadata_use.field_type);
+                        metadata_types.insert(metadata_use.key.clone(), metadata_use.field_type);
                     }
 
                     match metadata_use.access {

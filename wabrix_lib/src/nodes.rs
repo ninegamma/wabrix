@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use ts_rs::TS;
 use wabrix_base::interface::batch::Batch;
-use wabrix_api::{MetadataFieldBinding, RX_TIMESTAMP_METADATA_KEY};
+use wabrix_api::{MetadataU64Binding, RX_TIMESTAMP_METADATA_KEY};
 
 /// Node argument that opts into the built-in RX timestamp field.
 pub(crate) const RX_TIMESTAMP_ARG: &str = "rx_timestamp";
@@ -102,7 +102,7 @@ pub struct BatchRxNode {
     rx_source: Box<dyn BatchRx + Send>,
     received_packets: u64,
     batch_size: usize,
-    rx_timestamp_binding: Option<MetadataFieldBinding>,
+    rx_timestamp_binding: Option<MetadataU64Binding>,
     #[cfg(feature = "profiling")]
     total_cycles: u64,
     #[cfg(feature = "profiling")]
@@ -123,7 +123,7 @@ impl BatchRxNode {
         next_node: NodeId,
         rx_source: Box<dyn BatchRx + Send>,
         batch_size: usize,
-        rx_timestamp_binding: Option<MetadataFieldBinding>,
+        rx_timestamp_binding: Option<MetadataU64Binding>,
     ) -> Self {
         Self {
             id,

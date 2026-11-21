@@ -19,7 +19,7 @@ pub mod xscrubber_skel {
 pub use crate::pipeline::{spawn_worker_pipelines, PipelineFactory, PipelineRunner, PipelineStats};
 pub(crate) use crate::system_builder::XSocketRegistry;
 pub use wabrix_base::interface::batch::Batch;
-use wabrix_api::MetadataFieldBinding;
+use wabrix_api::MetadataU64Binding;
 pub(crate) use xsocket::XSocket;
 
 /// Trait for any node that acts as a packet source (ingress) in the DAG.
@@ -38,7 +38,7 @@ pub trait BatchRx {
         &mut self,
         batch: &mut Batch,
         max_count: usize,
-        rx_timestamp_binding: Option<MetadataFieldBinding>,
+        rx_timestamp_binding: Option<MetadataU64Binding>,
     ) -> anyhow::Result<usize>;
 
     /// replenish the fill queue, needed e.g. for warmup at thread start

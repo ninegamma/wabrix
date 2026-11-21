@@ -57,7 +57,7 @@ src_ip = "10.10.10.222"
 
 [pipelines.nodes.hot_node_data]
 generation_limit = "1000M"
-generation_rate = "9000K"
+generation_rate = "10800K"
 
 [[pipelines.nodes]]
 id = "tx_f0np0"
@@ -81,7 +81,7 @@ hot_args= {}
 # ===================================================================
 name = "inspector_pipe"
 workers = [1]
-poll_frequency = 5000
+poll_frequency = 2000
 # Target lifecycle state for this pipeline
 # Valid values: "Running", "Paused",
 desired_state = "Running"
