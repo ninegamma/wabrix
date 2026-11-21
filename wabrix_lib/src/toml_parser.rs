@@ -17,8 +17,7 @@ use wabrix_api::helpers::parse_suffixed_number;
 use wabrix_api::{
     MetadataFieldBinding, MetadataOffsetU16, MetadataOffsetU32, MetadataOffsetU64,
     MetadataOffsetU8, MetadataU16Binding, MetadataU32Binding, MetadataU64Binding,
-    MetadataU8Binding, ValidityBit, METADATA_CACHE_PAYLOAD_OFFSET_IN_PDU_CORE,
-    METADATA_CACHE_PAYLOAD_SIZE,
+    MetadataU8Binding, METADATA_CACHE_PAYLOAD_OFFSET_IN_PDU_CORE, METADATA_CACHE_PAYLOAD_SIZE,
 };
 use wabrix_base::frame_registry::MAX_UMEM;
 use wabrix_base::node_instance_id::NodeInstanceId;
@@ -578,7 +577,7 @@ pub struct NodeConfig {
     pub queues: Option<Vec<u32>>,
     /// Custom packet metadata fields used by this Wasm node. Native node
     /// metadata is defined by node code and selected through args. Wasm nodes
-    /// receive bindings as `wabrix.metadata.<key> = "<type>:<offset>:<bit>"`.
+    /// receive bindings as `wabrix.metadata.<key> = "<type>:<offset>"`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metadata: Vec<MetadataFieldConfig>,
     /// Runtime bindings derived from code-defined and Wasm-declared metadata.
@@ -729,10 +728,9 @@ impl NodeConfig {
             data.insert(
                 format!("wabrix.metadata.{key}"),
                 format!(
-                    "{}:{}:{}",
+                    "{}:{}",
                     field.field_type.as_str(),
-                    field.binding.byte_offset(),
-                    field.binding.validity_bit().index()
+                    field.binding.byte_offset()
                 ),
             );
         }
@@ -846,13 +844,6 @@ impl WabricksConfig {
                             ));
                         }
                     } else {
-                        if fields.len() == 16 {
-                            return Err(anyhow!(
-                                "Pipeline '{}': metadata declares more than 16 distinct fields; PduCore has a 16-bit validity mask",
-                                pipeline.name
-                            ));
-                        }
-
                         let field_index = fields.len();
                         field_indexes.insert(metadata_use.key.clone(), field_index);
                         fields.push(metadata_use.clone());
@@ -905,18 +896,6 @@ impl WabricksConfig {
                     ));
                 }
 
-                let validity_bit = u8::try_from(field_index)
-                    .ok()
-                    .and_then(|index| ValidityBit::try_from(index).ok())
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Pipeline '{}': metadata field '{}' has validity index {} outside 0..16",
-                            pipeline.name,
-                            metadata_use.key,
-                            field_index
-                        )
-                    })?;
-
                 let byte_offset = u8::try_from(byte_offset).map_err(|_| {
                     anyhow!(
                         "Pipeline '{}': metadata field '{}' offset {} exceeds the binding format",
@@ -935,7 +914,6 @@ impl WabricksConfig {
                                 byte_offset
                             )
                         })?,
-                        validity_bit,
                     }),
                     MetadataFieldType::U16 => MetadataFieldBinding::U16(MetadataU16Binding {
                         byte_offset: MetadataOffsetU16::try_from(byte_offset).map_err(|_| {
@@ -946,7 +924,6 @@ impl WabricksConfig {
                                 byte_offset
                             )
                         })?,
-                        validity_bit,
                     }),
                     MetadataFieldType::U32 => MetadataFieldBinding::U32(MetadataU32Binding {
                         byte_offset: MetadataOffsetU32::try_from(byte_offset).map_err(|_| {
@@ -957,7 +934,6 @@ impl WabricksConfig {
                                 byte_offset
                             )
                         })?,
-                        validity_bit,
                     }),
                     MetadataFieldType::U64 => MetadataFieldBinding::U64(MetadataU64Binding {
                         byte_offset: MetadataOffsetU64::try_from(byte_offset).map_err(|_| {
@@ -968,7 +944,6 @@ impl WabricksConfig {
                                 byte_offset
                             )
                         })?,
-                        validity_bit,
                     }),
                 };
 
@@ -1531,7 +1506,6 @@ impl WabricksConfig {
             // Native metadata comes from node code; Wasm nodes may declare
             // custom typed fields in TOML. Both feed the same pipeline layout.
             let mut metadata_writers = HashSet::new();
-            let mut metadata_readers = HashSet::new();
             let mut metadata_types = HashMap::new();
             for node in &pipeline.nodes {
                 for metadata_use in metadata_uses_for_node(node)? {
@@ -1550,27 +1524,30 @@ impl WabricksConfig {
 
                     match metadata_use.access {
                         MetadataAccess::Read => {
-                            metadata_readers.insert(metadata_use.key);
+                            if !metadata_writers.contains(&metadata_use.key) {
+                                return Err(anyhow!(
+                                    "Pipeline '{}': metadata key '{}' is read by node '{}' before any earlier node writes it",
+                                    pipeline.name,
+                                    metadata_use.key,
+                                    node.id
+                                ));
+                            }
                         }
                         MetadataAccess::Write => {
-                            // BatchRxNode can publish its receive TSC when
-                            // hardware RX timestamp collection is unavailable.
                             metadata_writers.insert(metadata_use.key);
                         }
                         MetadataAccess::ReadWrite => {
-                            metadata_readers.insert(metadata_use.key.clone());
+                            if !metadata_writers.contains(&metadata_use.key) {
+                                return Err(anyhow!(
+                                    "Pipeline '{}': metadata key '{}' is read by node '{}' before any earlier node writes it",
+                                    pipeline.name,
+                                    metadata_use.key,
+                                    node.id
+                                ));
+                            }
                             metadata_writers.insert(metadata_use.key);
                         }
                     }
-                }
-            }
-            for key in metadata_readers {
-                if !metadata_writers.contains(&key) {
-                    return Err(anyhow!(
-                        "Pipeline '{}': node metadata selects '{}' for reading, but no node selects it for writing",
-                        pipeline.name,
-                        key
-                    ));
                 }
             }
 

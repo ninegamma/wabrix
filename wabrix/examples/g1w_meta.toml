@@ -124,7 +124,7 @@ dst_mac = "44:49:88:06:63:38"
 
 [pipelines.nodes.hot_node_data]
 
-# Zero-based inspector delay-histogram bucket index, written when a sample is classified.
+# Zero-based inspector delay-histogram bucket index; 255 means no sample.
 [[pipelines.nodes.metadata]]
 key = "bucket"
 type = "u8"

@@ -10,9 +10,9 @@ use separator::Separatable;
 use spin::Mutex;
 use std::os::fd::{BorrowedFd, RawFd};
 use std::sync::Arc;
-use wabrix_api::{MetadataU64Binding, MAX_BATCH_SIZE};
 #[cfg(test)]
 use wabrix_api::MetadataOffsetU64;
+use wabrix_api::{MetadataU64Binding, MAX_BATCH_SIZE};
 use wabrix_base::common::formatting::PreciseSeparator;
 #[cfg(feature = "profiling")]
 use wabrix_base::frame_registry::get_tsc_frequency;
@@ -136,7 +136,7 @@ unsafe fn append_received_pdus<const RX_METADATA: bool>(
             } else {
                 receive_tsc
             };
-            let _ = pdu.w.metadata_cache_mut().set_u64(binding, timestamp);
+            pdu.w.set_metadata_u64(binding, timestamp);
         }
 
         // SAFETY: At most one initialized PDU is written per descriptor, so
@@ -1566,7 +1566,6 @@ mod tests {
     use crossbeam_queue::ArrayQueue;
     use wabrix_base::frame_registry::{FrameToken, MAX_UMEM};
     use wabrix_base::UmemPartition;
-    use wabrix_api::ValidityBit;
 
     fn with_rx_memory(
         test: impl FnOnce(&RuntimeUmemConfig, &SystemBus, &FrameOwnerLookup, &mut [u8]),
@@ -1703,8 +1702,7 @@ mod tests {
             let mut batch = Batch::new();
             let timestamp = 0x0102_0304_0506_0708u64;
             let binding = MetadataU64Binding {
-                byte_offset: MetadataOffsetU64::try_from(2).unwrap(),
-                validity_bit: ValidityBit::B0,
+                byte_offset: MetadataOffsetU64::try_from(4).unwrap(),
             };
             memory[121..129].copy_from_slice(&timestamp.to_ne_bytes());
             let descriptors = [FrameDesc::new(129).with_length(64)];
@@ -1722,10 +1720,7 @@ mod tests {
                 )
             };
             assert_eq!(appended, 1);
-            assert_eq!(
-                batch[0].w.metadata_cache().get_u64(binding),
-                Some(timestamp)
-            );
+            assert_eq!(batch[0].w.get_metadata_u64(binding), timestamp);
         });
     }
 
@@ -1738,8 +1733,7 @@ mod tests {
             // only seven bytes of headroom inside its own frame.
             let descriptors = [FrameDesc::new(2048 + 7).with_length(64)];
             let binding = MetadataU64Binding {
-                byte_offset: MetadataOffsetU64::try_from(2).unwrap(),
-                validity_bit: ValidityBit::B0,
+                byte_offset: MetadataOffsetU64::try_from(4).unwrap(),
             };
             // SAFETY: The descriptor names a live owned test frame. The helper
             // must reject metadata access because its headroom is too short.
@@ -1755,7 +1749,7 @@ mod tests {
                 );
             }
             assert_eq!(batch.len(), 1);
-            assert_eq!(batch[0].w.metadata_cache().get_u64(binding), Some(4321));
+            assert_eq!(batch[0].w.get_metadata_u64(binding), 4321);
         });
     }
 
@@ -1764,8 +1758,7 @@ mod tests {
         with_rx_memory(|config, bus, owners, memory| {
             let mut batch = Batch::new();
             let binding = MetadataU64Binding {
-                byte_offset: MetadataOffsetU64::try_from(2).unwrap(),
-                validity_bit: ValidityBit::B0,
+                byte_offset: MetadataOffsetU64::try_from(4).unwrap(),
             };
             memory[120..128].fill(0xff);
             let descriptors = [FrameDesc::new(128).with_length(64)];
@@ -1782,7 +1775,7 @@ mod tests {
                     Some((binding, 4321)),
                 );
             }
-            assert_eq!(batch[0].w.metadata_cache().get_u64(binding), Some(4321));
+            assert_eq!(batch[0].w.get_metadata_u64(binding), 4321);
         });
     }
 }
