@@ -1,3 +1,5 @@
+schema_version = 1
+
 # Multi-interface, single UMEM configuration example
 # Demonstrates multiple NICs with one UMEM domain
 #
@@ -17,101 +19,125 @@
 
 [wabrix]
 # Interface declarations (descriptive only - queue count determined by xsk config)
-ifaces = [
-    { name = "enp2s0f0np0", rxd = 512, txd = 512 },
-    { name = "enp2s0f1np1", rxd = 1024, txd = 1024 }
-]
 
-umem = [
-    # UMEM 0: Shared memory region for both interfaces
-    { id = 0, frame_size = 2048, frame_count = 131072, fq_size = 4096, cq_size = 4096, head_room = 128, partitions= 4 },
-]
+[wabrix.ifaces."enp2s0f0np0"]
+rxd = 512
+txd = 512
+
+[wabrix.ifaces."enp2s0f1np1"]
+rxd = 1024
+txd = 1024
+
+# UMEM 0: Shared memory region for both interfaces
+[wabrix.umem."0"]
+frame_size = 2048
+frame_count = 131072
+fq_size = 4096
+cq_size = 4096
+head_room = 128
+partitions = 4
 
 # XSK socket configuration (core affinity is derived from worker assignments)
-xsk = [
-    { iface = "enp2s0f0np0", queues = [0, 1, 2, 3], umem = 0, rxq_size = 4096, txq_size = 4096, zerocopy = true },
-    { iface = "enp2s0f1np1", queues = [0, 1, 2, 3], umem = 0, rxq_size = 4096, txq_size = 4096, zerocopy = true },
-]
+
+[[wabrix.xsk]]
+
+iface = "enp2s0f0np0"
+queues = [0, 1, 2, 3]
+umem = 0
+rxq_size = 4096
+txq_size = 4096
+zerocopy = true
+
+[[wabrix.xsk]]
+
+iface = "enp2s0f1np1"
+queues = [0, 1, 2, 3]
+umem = 0
+rxq_size = 4096
+txq_size = 4096
+zerocopy = true
 
 # Worker to core mapping
-workers = [
-    { id = 0, core = 0, partitions = [ { umem = 0, count = 1 } ] },
-    { id = 1, core = 1, partitions = [ { umem = 0, count = 1 } ] },
-    { id = 2, core = 2, partitions = [ { umem = 0, count = 2 } ] }
-]
 
+[wabrix.workers."0"]
+core = 0
+[wabrix.workers."0".partitions."0"]
+count = 1
 
-[[pipelines]]
-name = "l2_reflector"
+[wabrix.workers."1"]
+core = 1
+[wabrix.workers."1".partitions."0"]
+count = 1
+
+[wabrix.workers."2"]
+core = 2
+[wabrix.workers."2".partitions."0"]
+count = 2
+
+[pipelines."l2_reflector"]
 workers = [0, 1]
 
-    # --- Node 1: Source ---
-    [[pipelines.nodes]]
-    id = "l2_reflector.rx_root"
-    type = "BatchRxNode"
-    routes = ["l2_reflector.classifier"]
-    queues = [0, 1]
-    args = { source_type = "xsk", interface = "enp2s0f0np0" }
+# --- Node 1: Source ---
+[pipelines."l2_reflector".nodes."l2_reflector.rx_root"]
+type = "BatchRxNode"
+routes = ["l2_reflector.classifier"]
+queues = [0, 1]
+[pipelines."l2_reflector".nodes."l2_reflector.rx_root".args]
+source_type = "xsk"
+interface = "enp2s0f0np0"
 
-    # --- Node 2: Classifier ---
-    [[pipelines.nodes]]
-    id = "l2_reflector.classifier"
-    type = "ClassifierNode"
-    routes = ["l2_reflector.mac_swapper", "l2_reflector.drop_sink"]
-    args = { algo = "ipv4_filter" }
+# --- Node 2: Classifier ---
+[pipelines."l2_reflector".nodes."l2_reflector.classifier"]
+type = "ClassifierNode"
+routes = ["l2_reflector.mac_swapper", "l2_reflector.drop_sink"]
+[pipelines."l2_reflector".nodes."l2_reflector.classifier".args]
+algo = "ipv4_filter"
 
-    # --- Node 3: Transformer ---
-    [[pipelines.nodes]]
-    id = "l2_reflector.mac_swapper"
-    type = "MacSwapNode"
-    routes = ["l2_reflector.tx_sink"]
-    args = {}
+# --- Node 3: Transformer ---
+[pipelines."l2_reflector".nodes."l2_reflector.mac_swapper"]
+type = "MacSwapNode"
+routes = ["l2_reflector.tx_sink"]
 
-    # --- Node 4: Sink ---
-    [[pipelines.nodes]]
-    id = "l2_reflector.tx_sink"
-    type = "BatchTxNode"
-    queues = [0, 1]
-    args = { sink_type = "xsk", interface = "enp2s0f0np0" }
+# --- Node 4: Sink ---
+[pipelines."l2_reflector".nodes."l2_reflector.tx_sink"]
+type = "BatchTxNode"
+queues = [0, 1]
+[pipelines."l2_reflector".nodes."l2_reflector.tx_sink".args]
+sink_type = "xsk"
+interface = "enp2s0f0np0"
 
-    # --- Node 5: Drop ---
-    [[pipelines.nodes]]
-    id = "l2_reflector.drop_sink"
-    type = "DropNode"
-    args = {}
+# --- Node 5: Drop ---
+[pipelines."l2_reflector".nodes."l2_reflector.drop_sink"]
+type = "DropNode"
 
-[[pipelines]]
-name = "drop_if_0"
+[pipelines."drop_if_0"]
 workers = [2, 2]
 
-    # --- Node 1: Source ---
-    [[pipelines.nodes]]
-    id = "drop_if_0.rx_root"
-    type = "BatchRxNode"
-    routes = ["drop_if_0.drop_sink"]
-    queues = [2, 3]
-    args = { source_type = "xsk", interface = "enp2s0f0np0" }
+# --- Node 1: Source ---
+[pipelines."drop_if_0".nodes."drop_if_0.rx_root"]
+type = "BatchRxNode"
+routes = ["drop_if_0.drop_sink"]
+queues = [2, 3]
+[pipelines."drop_if_0".nodes."drop_if_0.rx_root".args]
+source_type = "xsk"
+interface = "enp2s0f0np0"
 
-    # --- Node 2: Drop ---
-    [[pipelines.nodes]]
-    id = "drop_if_0.drop_sink"
-    type = "DropNode"
-    args = {}
+# --- Node 2: Drop ---
+[pipelines."drop_if_0".nodes."drop_if_0.drop_sink"]
+type = "DropNode"
 
-[[pipelines]]
-name = "drop_if_1"
+[pipelines."drop_if_1"]
 workers = [2, 2, 2 ,2]
 
-    # --- Node 1: Source ---
-    [[pipelines.nodes]]
-    id = "drop_if_1.rx_root"
-    type = "BatchRxNode"
-    routes = ["drop_if_1.drop_sink"]
-    queues = [0, 1, 2, 3]
-    args = { source_type = "xsk", interface = "enp2s0f1np1" }
+# --- Node 1: Source ---
+[pipelines."drop_if_1".nodes."drop_if_1.rx_root"]
+type = "BatchRxNode"
+routes = ["drop_if_1.drop_sink"]
+queues = [0, 1, 2, 3]
+[pipelines."drop_if_1".nodes."drop_if_1.rx_root".args]
+source_type = "xsk"
+interface = "enp2s0f1np1"
 
-    # --- Node 2: Drop ---
-    [[pipelines.nodes]]
-    id = "drop_if_1.drop_sink"
-    type = "DropNode"
-    args = {}
+# --- Node 2: Drop ---
+[pipelines."drop_if_1".nodes."drop_if_1.drop_sink"]
+type = "DropNode"

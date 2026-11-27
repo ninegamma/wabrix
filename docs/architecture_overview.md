@@ -4,7 +4,7 @@ Wabrix is a run-to-completion (RTC) userspace networking engine built on AF_XDP,
 
 ## 1. Configuration
 
-* **`WabricksConfig`:** The root configuration contains a typed `wabrix` section, `pipelines`, and optional GUI `layout` data. The `[wabrix]` section defines `ifaces`, `umem`, `xsk`, and `workers`; pipelines use `[[pipelines]]`. Node argument and data maps use string values.
+* **`WabricksConfig`:** The root configuration requires schema version 1 and contains a typed `wabrix` section, `pipelines`, and optional GUI `layout` data. Interfaces, UMEMs, XSK mappings, workers, pipelines, pipeline nodes, and worker partition requests use keyed tables. Node arguments and data are written as TOML tables and converted to strings for node implementations.
 * **Validation:** Checks UMEM/ring resource requirements, partition divisibility, and queue/worker assignments before system construction.
 * **Translation:** Expands the configuration into runtime worker, socket, and pipeline definitions. It creates each `NodeInstanceId` from its worker ID, pipeline name, node name, and node type.
 

@@ -1,16 +1,24 @@
 # wabrix TOML Configuration Reference
 
 The wabrix configuration file (default: `wabrix.toml`) is passed via the `-c/--config` flag.
-It has three top-level sections: `[wabrix]`, `[[pipelines]]`, and `[layout]`.
+Every configuration must declare `schema_version = 1`. Infrastructure,
+pipelines, pipeline nodes, and partition requests use keyed tables. Node
+argument maps use named tables so each setting has a clear TOML type.
 
 ---
 
 ## Top-Level Structure
 
 ```toml
-[wabrix]          # required — hardware and memory infrastructure
-[[pipelines]]      # optional (array) — packet processing graphs
-[layout]           # optional — UI node positions, managed by the frontend
+schema_version = 1
+
+[wabrix]           # hardware and memory infrastructure
+[wabrix.ifaces."eth0"] # one table per interface, keyed by interface name
+[wabrix.umem."0"]      # one table per UMEM, keyed by UMEM ID
+[[wabrix.xsk]]           # one mapping table; its `iface` field names the interface
+[wabrix.workers."0"]   # one table per worker, keyed by worker ID
+[pipelines.forward]     # one table per processing graph
+[layout."pipeline/node"] # optional UI position
 ```
 
 ---
@@ -21,13 +29,13 @@ All four sub-keys have defaults, but in practice `umem`, `xsk`, and `workers` mu
 
 ### wabrix.ifaces — Interface Declarations
 
-Array of network interfaces used by Wabrix. Non-veth interfaces must exist on the system.
+Keyed tables of network interfaces used by Wabrix. Non-veth interfaces must exist on the system.
 
-Default: `[{ name = "lo" }]`
+Default: one entry named `lo`.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `name` | string | **yes** | Interface name (e.g. `"enp2s0f0np0"`). Must be unique. |
+| table key | string | **yes** | Interface name (e.g. `enp2s0f0np0`). |
 | `rxd` | integer | no | NIC RX descriptor ring size. |
 | `txd` | integer | no | NIC TX descriptor ring size. |
 | `irq_core` | integer | no | CPU core for NIC interrupt affinity. |
@@ -38,7 +46,7 @@ Default: `[{ name = "lo" }]`
 | `mac_if` | string | no | MAC address source interface (veth inherits its MAC from this). |
 | `ipnet` | string | no | IP address and prefix length assigned to the interface, e.g. `"192.168.1.1/24"`. |
 | `checksum_offload` | boolean | no | Enable TX checksum offload. Default `false`. For veth, targets the peer. |
-| `napi` | table | no | Interface-wide Linux NAPI busy-poll settings. |
+| `napi` | table | no | Interface-wide Linux NAPI busy-poll settings, declared below the interface with `[wabrix.ifaces."<interface>".napi]`. |
 
 Fields within `napi`:
 
@@ -51,26 +59,37 @@ Fields within `napi`:
 
 **Example:**
 ```toml
-ifaces = [
-    { name = "enp2s0f0np0", rxd = 8160, txd = 4096, irq_core = 8 },
-    { name = "enp2s0f1np1", irq_core = 9,
-      napi = { flush_timeout_ns = 60000, defer_irqs = 1024 } },
-    { name = "veth_wabrix", type = "veth", namespace = "ns-wabrix",
-      peer = "tap-veth", mac_if = "enp2s0f0np0", ipnet = "192.168.177.222/24" },
-]
+schema_version = 1
+[wabrix.ifaces."enp2s0f0np0"]
+rxd = 8160
+txd = 4096
+irq_core = 8
+
+[wabrix.ifaces."enp2s0f1np1"]
+irq_core = 9
+[wabrix.ifaces."enp2s0f1np1".napi]
+flush_timeout_ns = 60000
+defer_irqs = 1024
+
+[wabrix.ifaces."veth_wabrix"]
+type = "veth"
+namespace = "ns-wabrix"
+peer = "tap-veth"
+mac_if = "enp2s0f0np0"
+ipnet = "192.168.177.222/24"
 ```
 
 ---
 
 ### wabrix.umem — User Memory Regions
 
-Array of AF_XDP UMEM (shared packet buffer) configurations. At least one is required.
+Keyed tables of AF_XDP UMEM (shared packet buffer) configurations. At least one is required.
 
-Default: one entry with `id=0`, `frame_size=2048`, `frame_count=65536`, `fq_size=8192`, `cq_size=8192`, `head_room=128`, `partitions=1`.
+Default: one entry keyed by `"0"` with `frame_size=2048`, `frame_count=65536`, `fq_size=8192`, `cq_size=8192`, `head_room=128`, `partitions=1`.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `id` | integer | **yes** | Unique UMEM identifier. Must be 0–255. |
+| table key | integer | **yes** | UMEM identifier. Must be 0–255. |
 | `frame_size` | integer | **yes** | Size in bytes of each frame. Must be a power of 2 and > 0. |
 | `frame_count` | integer | **yes** | Total number of frames in the UMEM. Must be > 0 and evenly divisible by `partitions`. The UMEM byte size (`frame_count × frame_size`) must be a multiple of the system's huge-page size; reserve enough huge pages for the UMEM. |
 | `fq_size` | integer | **yes** | Fill queue ring size. Must be > 0. |
@@ -84,19 +103,25 @@ UMEM memory is mapped with huge pages. For example, with 2 MiB huge pages and a 
 
 **Example:**
 ```toml
-umem = [
-    { id = 0, frame_size = 2048, frame_count = 524288, fq_size = 32768, cq_size = 16384,
-      head_room = 128, partitions = 4 },
-]
+schema_version = 1
+[wabrix.umem."0"]
+frame_size = 2048
+frame_count = 524288
+fq_size = 32768
+cq_size = 16384
+head_room = 128
+partitions = 4
 ```
 
 ---
 
 ### wabrix.xsk — XDP Socket Mappings
 
-Array of AF_XDP socket bindings. At least one is required.
+An array of AF_XDP socket mapping tables. Repeat `[[wabrix.xsk]]` for each
+mapping; use `iface` to select the interface. Put queues that share settings
+in the same mapping's `queues` array. At least one mapping is required.
 
-Default: `[{ iface = "lo", queues = [0], umem = 0, rxq_size = 8192, txq_size = 8192, zerocopy = true, xdp_mode = "auto" }]`
+Default: one mapping for `lo`, queue `0`, using UMEM `0`.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
@@ -114,68 +139,110 @@ Default: `[{ iface = "lo", queues = [0], umem = 0, rxq_size = 8192, txq_size = 8
 
 **Example:**
 ```toml
-xsk = [
-    { iface = "enp2s0f0np0", queues = [0, 1], umem = 0, rxq_size = 4096, txq_size = 4096,
-      zerocopy = true, xdp_mode = "auto" },
-    { iface = "enp2s0f1np1", queues = [0], umem = 1, rxq_size = 2048, txq_size = 2048,
-      zerocopy = true, xdp_mode = "auto", poll_mode = "napi_busy_poll",
-      napi_poll_timeout_ns = 2050, busy_poll_ns = 3000, busy_poll_budget = 1024 },
-]
+schema_version = 1
+[[wabrix.xsk]]
+iface = "enp2s0f0np0"
+queues = [0, 1]
+umem = 0
+rxq_size = 4096
+txq_size = 4096
+zerocopy = true
+xdp_mode = "auto"
+
+[[wabrix.xsk]]
+iface = "enp2s0f0np0"
+queues = [2]
+umem = 0
+rxq_size = 2048
+txq_size = 2048
+zerocopy = true
+xdp_mode = "auto"
+
+[[wabrix.xsk]]
+
+iface = "enp2s0f1np1"
+queues = [0]
+umem = 1
+rxq_size = 2048
+txq_size = 2048
+zerocopy = true
+xdp_mode = "auto"
+poll_mode = "napi_busy_poll"
+napi_poll_timeout_ns = 2050
+busy_poll_ns = 3000
+busy_poll_budget = 1024
 ```
 
 ---
 
 ### wabrix.workers — Worker Thread Configuration
 
-Array of worker threads. At least one is required.
+Keyed tables of worker threads. At least one is required.
 
-Default: one worker with `id=0`, `core=0`, `partitions=[{ umem=0, count=1 }]`, and `no_turbo` omitted.
+Default: one worker keyed by `"0"` with `core=0` and `turbo=false`.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `id` | integer | **yes** | Unique worker identifier. |
+| table key | integer | **yes** | Worker identifier. |
 | `core` | integer | **yes** | Logical CPU core to pin this worker to. Must be < total available cores. |
-| `partitions` | array of objects | no | UMEM partition requests (see below). Default `[]`. |
-| `no_turbo` | boolean or string | no | `true` locks frequency at base; `false` restores turbo-capable limits; omitted leaves current limits unchanged. See below. |
+| `partitions` | table keyed by UMEM ID | no | UMEM partition requests (see below), each declared as `[wabrix.workers."<worker-id>".partitions."<umem-id>"]`. Default `{}`. |
+| `turbo` | boolean | no | `true` restores turbo-capable hardware limits; `false` locks frequency at base. Default `false`. See below. |
 
-Each element of `partitions`:
+Each `partitions` entry:
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `umem` | integer | **yes** | UMEM `id` to request partitions from. |
+| table key | integer | **yes** | UMEM `id` to request partitions from. |
 | `count` | integer | **yes** | Number of partitions to claim. Must be > 0 and ≤ the UMEM's `partitions` value. Total across all workers cannot exceed the UMEM's `partitions`. |
+
+Each worker has at most one entry per UMEM. When saving an in-memory
+configuration with repeated requests for the same worker and UMEM, Wabrix
+combines them by adding their counts.
 
 **Example:**
 ```toml
-workers = [
-    { id = 0, core = 9,  partitions = [{ umem = 0, count = 1 }] },
-    { id = 1, core = 10, partitions = [{ umem = 0, count = 1 }, { umem = 1, count = 1 }] },
-]
+schema_version = 1
+[wabrix.workers."0"]
+core = 9
+[wabrix.workers."0".partitions."0"]
+count = 1
+
+[wabrix.workers."1"]
+core = 10
+[wabrix.workers."1".partitions."0"]
+count = 1
+
+[wabrix.workers."1".partitions."1"]
+count = 1
 ```
 
 #### Worker CPU frequency settings
 
-Each worker can optionally specify `no_turbo`:
+Each worker can opt into turbo operation with `turbo = true`. Omitted `turbo`
+defaults to `false` and locks the worker to its reported base frequency:
 
 ```toml
-workers = [
-    { id = 0, core = 2, no_turbo = true },
-    { id = 1, core = 3, no_turbo = false },
-    { id = 2, core = 4 },
-]
+schema_version = 1
+[wabrix.workers."0"]
+core = 2
+turbo = true
+
+[wabrix.workers."1"]
+core = 3
+turbo = false
+
+[wabrix.workers."2"]
+core = 4
 ```
 
-- `true` sets both `scaling_min_freq` and `scaling_max_freq` to the CPU's
-  `base_frequency`.
-- `false` restores `scaling_min_freq` and `scaling_max_freq` from
+- `turbo = true` restores `scaling_min_freq` and `scaling_max_freq` from
   `cpuinfo_min_freq` and `cpuinfo_max_freq`. This removes a previous Wabrix
   base-frequency cap and allows turbo when the system and firmware permit it.
-- An omitted setting leaves the current frequency limits unchanged. Omission
-  does not undo a cap established by an earlier run.
+- `turbo = false` sets both `scaling_min_freq` and `scaling_max_freq` to the
+  CPU's `base_frequency`. This is the default, including when `turbo` is omitted.
 
-Both TOML booleans and strings (`"true"` and `"false"`) are accepted. Default
-workers and workers created by the generator configuration helper omit the
-setting.
+Use TOML booleans (`true` or `false`); quoted strings are rejected. Workers
+created by the generator configuration helper also default to `turbo = false`.
 
 The limits apply to the whole Linux cpufreq policy, which can include multiple
 logical CPUs. Workers sharing a policy should use consistent settings.
@@ -189,32 +256,46 @@ when workers stop.
 
 ---
 
-## [[pipelines]] — Packet Processing Pipelines
+## [pipelines.<name>] — Packet Processing Pipelines
 
 Each pipeline is a directed processing graph. Pipelines are optional; there is no default.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `name` | string | **yes** | Pipeline name. Should be unique. |
+| table key | string | **yes** | Pipeline name. |
 | `workers` | array of integers | **yes** | Worker IDs this pipeline runs on. Non-empty. Each worker gets its own instance. |
-| `nodes` | array of node tables | **yes** | Processing nodes (non-empty). |
+| `nodes` | table of node tables | **yes** | Processing nodes keyed by node ID (non-empty). |
+
+Pipelines and individual nodes may set `desired_state` in a nested table. The
+supported modes are `running`, `paused`, and `stopping`; `delay_ms` is optional
+and applies only to `running`.
+
+```toml
+schema_version = 1
+[pipelines."wire"]
+workers = [0]
+[pipelines."wire".desired_state]
+mode = "running"
+delay_ms = 1000
+```
 
 ---
 
-### [[pipelines.nodes]] — Processing Nodes
+### [pipelines.<name>.nodes.<node_id>] — Processing Nodes
 
-Each pipeline contains an array of node tables declared with `[[pipelines.nodes]]`.
+Each pipeline contains a keyed table of processing nodes. The node ID is the
+table key; `routes` entries refer to those keys.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `id` | string | **yes** | Node identifier, unique within the pipeline. |
+| table key | string | **yes** | Node identifier, unique within the pipeline. |
 | `type` | string | **yes** | Node type (see node types below). |
 | `routes` | array of strings | no | Node IDs that receive packets from this node. Default `[]`. All referenced IDs must exist in the same pipeline. |
 | `queues` | array of integers | no | Hardware queue IDs. Length must equal the pipeline's `workers` array length; `queues[i]` maps to `workers[i]`. Required for `BatchRxNode` and `BatchTxNode` when binding to a hardware queue. |
 | `labels` | array of strings | no | Metric label names for WASM output routes. |
-| `args` | inline table | no | Node-specific key/value arguments. Values may be strings, integers, floats, or booleans (non-string values are coerced to strings). Default `{}`. |
-| `hot_args` | inline table or table section | no | Live-updatable key/value arguments. Same value types as `args`. Take precedence over `args` for the same key. Always serialized as an inline table on save. See [Hot Args](#hot-args) below. |
-| `node_data` | inline table | no | Initial state/configuration passed into WASM modules. Same value types as `args`. |
+| `args` | table | no | Node-specific key/value arguments. Values may be strings, integers, floats, or booleans (non-string values are converted to strings). Default `{}`. |
+| `hot_args` | table | no | Live-updatable key/value arguments. Same value types as `args`. Take precedence over `args` for the same key. See [Hot Args](#hot-args) below. |
+| `node_data` | table | no | Initial state/configuration passed into WASM modules. Same value types as `args`. |
 
 For packet metadata declarations and their cache bindings, see
 [Packet Metadata](metadata.md).
@@ -223,33 +304,29 @@ For packet metadata declarations and their cache bindings, see
 
 ### Hot Args
 
-`hot_args` is a TOML sub-table (written as `[pipelines.nodes.hot_args]`) that holds parameters which can be updated at runtime without restarting the dataplane.
+`hot_args` is a TOML sub-table written as
+`[pipelines.<name>.nodes.<node_id>.hot_args]` that holds parameters which can
+be updated at runtime without restarting the dataplane.
 
 **Key properties:**
 
 - **Startup:** Values are parsed once and loaded into the node's typed `NodeDynamicState` alongside the values from `args`. Where the same key appears in both, `hot_args` takes precedence (via `effective_arg()`).
 - **Live update:** The GUI "⚡ APPLY LIVE UPDATE" button pushes changed `hot_args` to the running dataplane via `POST /api/pipeline/update`. Workers pick up the new values on the next batch boundary with no downtime.
 - **Persistence:** A live update writes the new values to the in-memory base config, so a subsequent "File → Save to Disk" captures them. They are not auto-written to disk on update.
-- **Syntax:** `hot_args` accepts both an inline table and a TOML table section. It is always written back as an inline table by File → Save to Disk:
+- **Syntax:** Use a TOML table section for `args`, `hot_args`, and node data:
 
 ```toml
-# inline form (preferred, written by Save to Disk)
-[[pipelines.nodes]]
-id = "pctgen"
+schema_version = 1
+[pipelines.example]
+workers = [0]
+[pipelines.example.nodes."pctgen"]
 type = "PacketGenerator"
-args = { umem = "0" }
-hot_args = { pps = "1024", batch_size = "256", packet_count = "10000", dst_ip = "192.168.177.1", dst_mac = "08:bf:b8:0a:0b:0c" }
-
-# table-section form (also accepted on load)
-[[pipelines.nodes]]
-id = "pctgen"
-type = "PacketGenerator"
-args = { umem = "0" }
-
-[pipelines.nodes.hot_args]
-pps = "1024"
-batch_size = "256"
-packet_count = "10000"
+[pipelines.example.nodes."pctgen".args]
+umem = 0
+[pipelines.example.nodes."pctgen".hot_args]
+pps = 1024
+batch_size = 256
+packet_count = 10000
 dst_ip = "192.168.177.1"
 dst_mac = "08:bf:b8:0a:0b:0c"
 ```
@@ -331,7 +408,9 @@ Environment-variable expansion applies to node argument keys ending in
 `_file_path` in both `args` and `hot_args`. For example:
 
 ```toml
-hot_args = { wasm_file_path = "${HOME}/plugins/filter.wasm" }
+schema_version = 1
+[pipelines.example.nodes."pctgen".hot_args]
+wasm_file_path = "${HOME}/plugins/filter.wasm"
 ```
 
 Wabrix substitutes these references directly; it does not run a shell or
@@ -380,6 +459,7 @@ Keys are strings of the form `"pipeline_name/node_id"` or infrastructure identif
 
 **Example:**
 ```toml
+schema_version = 1
 [layout."my_pipeline/rx_source"]
 x = 207.23
 y = 335.46
@@ -390,60 +470,85 @@ y = 335.46
 ## Full Configuration Example
 
 ```toml
-[wabrix]
-ifaces = [
-    { name = "enp2s0f0np0", rxd = 8160, txd = 4096, irq_core = 8 },
-    { name = "enp2s0f1np1", rxd = 8160, txd = 4096, irq_core = 8 },
-]
+schema_version = 1
 
-umem = [
-    { id = 0, frame_size = 2048, frame_count = 262144, fq_size = 65536,
-      cq_size = 65536, head_room = 128, partitions = 2 },
-]
+[wabrix.ifaces."enp2s0f0np0"]
+rxd = 8160
+txd = 4096
+irq_core = 8
 
-xsk = [
-    { iface = "enp2s0f0np0", queues = [0], umem = 0, rxq_size = 32768, txq_size = 8192, zerocopy = true },
-    { iface = "enp2s0f1np1", queues = [0], umem = 0, rxq_size = 32768, txq_size = 8192, zerocopy = true },
-]
+[wabrix.ifaces."enp2s0f1np1"]
+rxd = 8160
+txd = 4096
+irq_core = 8
 
-workers = [
-    { id = 0, core = 9,  partitions = [{ umem = 0, count = 1 }] },
-    { id = 1, core = 10, partitions = [{ umem = 0, count = 1 }] },
-]
+[wabrix.umem."0"]
+frame_size = 2048
+frame_count = 262144
+fq_size = 65536
+cq_size = 65536
+head_room = 128
+partitions = 2
 
-[[pipelines]]
-name = "wire_f0_to_f1"
+[[wabrix.xsk]]
+iface = "enp2s0f0np0"
+queues = [0]
+umem = 0
+rxq_size = 32768
+txq_size = 8192
+zerocopy = true
+
+[[wabrix.xsk]]
+iface = "enp2s0f1np1"
+queues = [0]
+umem = 0
+rxq_size = 32768
+txq_size = 8192
+zerocopy = true
+
+[wabrix.workers."0"]
+core = 9
+[wabrix.workers."0".partitions."0"]
+count = 1
+
+[wabrix.workers."1"]
+core = 10
+[wabrix.workers."1".partitions."0"]
+count = 1
+
+[pipelines."wire_f0_to_f1"]
 workers = [0]
 
-    [[pipelines.nodes]]
-    id = "rx"
-    type = "BatchRxNode"
-    routes = ["tx"]
-    queues = [0]
-    args = { interface = "enp2s0f0np0", batch_size = "256" }
+[pipelines."wire_f0_to_f1".nodes."rx"]
+type = "BatchRxNode"
+routes = ["tx"]
+queues = [0]
+[pipelines."wire_f0_to_f1".nodes."rx".args]
+interface = "enp2s0f0np0"
+batch_size = 256
 
-    [[pipelines.nodes]]
-    id = "tx"
-    type = "BatchTxNode"
-    queues = [0]
-    args = { interface = "enp2s0f1np1" }
+[pipelines."wire_f0_to_f1".nodes."tx"]
+type = "BatchTxNode"
+queues = [0]
+[pipelines."wire_f0_to_f1".nodes."tx".args]
+interface = "enp2s0f1np1"
 
-[[pipelines]]
-name = "wire_f1_to_f0"
+[pipelines."wire_f1_to_f0"]
 workers = [1]
 
-    [[pipelines.nodes]]
-    id = "rx"
-    type = "BatchRxNode"
-    routes = ["tx"]
-    queues = [0]
-    args = { interface = "enp2s0f1np1", batch_size = "256" }
+[pipelines."wire_f1_to_f0".nodes."rx"]
+type = "BatchRxNode"
+routes = ["tx"]
+queues = [0]
+[pipelines."wire_f1_to_f0".nodes."rx".args]
+interface = "enp2s0f1np1"
+batch_size = 256
 
-    [[pipelines.nodes]]
-    id = "tx"
-    type = "BatchTxNode"
-    queues = [0]
-    args = { interface = "enp2s0f0np0" }
+[pipelines."wire_f1_to_f0".nodes."tx"]
+type = "BatchTxNode"
+queues = [0]
+[pipelines."wire_f1_to_f0".nodes."tx".args]
+interface = "enp2s0f0np0"
 ```
 
 ---

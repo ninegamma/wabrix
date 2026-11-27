@@ -93,20 +93,26 @@ whether the node uses it; it does not redeclare the type or access role. For
 example, `BatchRxNode` provides `rx-timestamp` as a `u64`:
 
 ```toml
+schema_version = 1
+
 [wabrix]
-ifaces = [
-  { name = "enp2s0f1np1", rx_timestamp = true },
-]
 
-[[pipelines.nodes]]
-id = "rx"
+[wabrix.ifaces."enp2s0f1np1"]
+rx_timestamp = true
+
+[pipelines.metadata_demo]
+workers = [0]
+[pipelines.metadata_demo.nodes."rx"]
 type = "BatchRxNode"
-args = { interface = "enp2s0f1np1", rx_timestamp = "cache_preferred" }
+[pipelines.metadata_demo.nodes."rx".args]
+interface = "enp2s0f1np1"
+rx_timestamp = "cache_preferred"
 
-[[pipelines.nodes]]
-id = "inspector"
+[pipelines.metadata_demo.nodes."inspector"]
 type = "WasmEngine"
-args = { umem = "1", rx_timestamp = "cache_preferred" }
+[pipelines.metadata_demo.nodes."inspector".args]
+umem = 1
+rx_timestamp = "cache_preferred"
 ```
 
 For this field, `BatchRxNode` is the writer and `WasmEngine` is a reader.
@@ -115,35 +121,40 @@ collection. The node still writes the metadata when hardware collection is
 disabled or no hardware timestamp is returned; it uses the RX TSC timestamp in
 that case.
 
-Wasm nodes may declare custom fields with `[[pipelines.nodes.metadata]]`:
+Wasm nodes may declare custom fields with
+`[pipelines.<name>.nodes.<node_id>.metadata.<key>]`. The metadata key is the
+table key, so it is not repeated inside the declaration:
 
 ```toml
-[[pipelines.nodes]]
-id = "inspector"
+schema_version = 1
+[pipelines.metadata_demo]
+workers = [0]
+[pipelines.metadata_demo.nodes."inspector"]
 type = "WasmEngine"
 routes = ["u8_counter", "drop"]
-args = { umem = "1", rx_timestamp = "cache_preferred" }
+[pipelines.metadata_demo.nodes."inspector".args]
+umem = 1
+rx_timestamp = "cache_preferred"
 
-[[pipelines.nodes.metadata]]
-key = "bucket"
+[pipelines.metadata_demo.nodes."inspector".metadata."bucket"]
 type = "u8"
 access = "write"
 cache_preferred = true
 
-[[pipelines.nodes]]
-id = "u8_counter"
+[pipelines.metadata_demo.nodes."u8_counter"]
 type = "WasmEngine"
 routes = ["drop", "drop"]
-args = { umem = "1" }
+[pipelines.metadata_demo.nodes."u8_counter".args]
+umem = 1
 
-[pipelines.nodes.node_data]
+[pipelines.metadata_demo.nodes."u8_counter".node_data]
 metadata_key = "bucket"
 
-[[pipelines.nodes.metadata]]
-key = "bucket"
+[pipelines.metadata_demo.nodes."u8_counter".metadata."bucket"]
 type = "u8"
 access = "read"
 ```
+
 
 `access` accepts `read`, `write`, or `read_write`. Custom declarations are
 currently supported only on `WasmEngine` nodes. A field declared for reading

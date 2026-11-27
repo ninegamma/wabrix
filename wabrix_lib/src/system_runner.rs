@@ -91,7 +91,7 @@ pub struct WabrixSystem {
     pub(crate) control_senders: Vec<Sender<Arc<ControlEvent>>>,
 }
 
-pub(crate) type WorkerRunner = (CoreId, Option<bool>, Vec<crate::pipeline::PipelineRunner>);
+pub(crate) type WorkerRunner = (CoreId, bool, Vec<crate::pipeline::PipelineRunner>);
 
 impl WabrixSystem {
     /// returns handles of all spawned worker threads, telemetry logger thread, and dst port stats
@@ -127,7 +127,7 @@ impl WabrixSystem {
         let mut control_senders = std::mem::take(&mut self.control_senders);
 
         for (worker_id, entry) in self.worker_runners.into_iter().enumerate() {
-            let (core_id, no_turbo, runners) = match entry {
+            let (core_id, turbo, runners) = match entry {
                 Some(v) => v,
                 None => continue,
             };
@@ -152,7 +152,7 @@ impl WabrixSystem {
                 runners,
                 crate::pipeline::WorkerPipelineSpawnConfig {
                     core_id,
-                    no_turbo,
+                    turbo,
                     frame_registry,
                     shutdown: shutdown_clone,
                     workers_completed: workers_completed_clone,

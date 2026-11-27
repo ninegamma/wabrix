@@ -26,14 +26,24 @@ Load Config → Configure Interfaces → Load BPF → Attach XDP → Start Worke
 From the TOML file:
 
 ```toml
-[wabrix]
-ifaces = [
-    { name = "enp114s0f0", rxd = 4096, txd = 4096, queues = 2 }
-]
+schema_version = 1
+
+[wabrix.ifaces."enp114s0f0"]
+rxd = 4096
+txd = 4096
+
+[[wabrix.xsk]]
+iface = "enp114s0f0"
+queues = [0, 1]
+umem = 0
+rxq_size = 2048
+txq_size = 2048
+zerocopy = true
 ```
 
-- **name**: Interface name (e.g., "eth0", "enp114s0f0")
-- **queues**: Number of combined RX/TX queues to configure
+- The interface name is the key in `[wabrix.ifaces."enp114s0f0"]`.
+- **iface**: Interface name this mapping uses.
+- **queues**: Queue IDs bound to AF_XDP sockets. Queues with the same socket settings can share one `queues` array; add another `[[wabrix.xsk]]` table when settings differ.
 - **rxd**: RX ring buffer size (number of receive descriptors)
 - **txd**: TX ring buffer size (number of transmit descriptors)
 
@@ -77,7 +87,7 @@ Interface configuration requires root/sudo:
 
 ### Interface Does Not Exist
 
-```
+```text
 Error: Interface eth0 does not exist
 ```
 
@@ -100,7 +110,7 @@ WARN: Failed to set queue count on eth0: Operation not supported
 
 ### Ring Size Configuration Failed
 
-```
+```text
 WARN: Failed to set ring sizes on eth0: Operation not supported
 ```
 
@@ -116,7 +126,7 @@ WARN: Failed to set ring sizes on eth0: Operation not supported
 
 ### No Link Detected
 
-```
+```text
 WARN: Interface enp114s0f0 has no link (no carrier)
 ```
 
@@ -124,7 +134,6 @@ WARN: Interface enp114s0f0 has no link (no carrier)
 
 **Solution:** Check physical connection. The program will continue but won't receive packets.
 
-```
 
 ## Manual Configuration
 
@@ -148,7 +157,6 @@ ip link show enp114s0f0 # Check interface state
 
 Wabrix will detect the existing configuration and skip redundant steps.
 
-```
 
 This shows:
 - Interface existence checks

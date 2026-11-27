@@ -42,7 +42,7 @@ pub fn reconcile_config(
     current: &WabricksConfig,
     target: &WabricksConfig,
 ) -> ReconciliationResult {
-    // Worker policies, including an explicit turbo request, are applied at startup.
+    // Worker turbo policies are applied at startup.
     if current.wabrix.workers != target.wabrix.workers {
         return ReconciliationResult::FullRestart;
     }
@@ -125,7 +125,7 @@ pub fn reconcile_config(
                     return ReconciliationResult::FullRestart;
                 };
                 let state = match desired_state {
-                    PipelineLifecycle::Running | PipelineLifecycle::RunningDelayed(_) => 1,
+                    PipelineLifecycle::Running { .. } => 1,
                     PipelineLifecycle::Paused | PipelineLifecycle::Stopping => 0,
                 };
                 generated_events.push(Arc::new(ControlEvent {
@@ -229,7 +229,9 @@ pub fn reconcile_config(
         // Preserve that runtime state unless a lifecycle transition was requested.
         if lifecycle_changed {
             match target_pipeline.lifecycle_state.as_ref() {
-                Some(PipelineLifecycle::RunningDelayed(delay_ms)) => {
+                Some(PipelineLifecycle::Running {
+                    delay_ms: Some(delay_ms),
+                }) => {
                     offline_config.lifecycle_state = Some(PipelineLifecycle::Paused);
                     offline_config.startup_delay_ms = Some(*delay_ms);
                     offline_config.delayed_start_at = None;
@@ -356,7 +358,8 @@ mod tests {
     fn node_operational_state_change_generates_control_event() {
         let current = config("TcpNode", None, None);
         let mut target = config("TcpNode", None, None);
-        target.pipelines[0].nodes[0].desired_state = Some(PipelineLifecycle::Running);
+        target.pipelines[0].nodes[0].desired_state =
+            Some(PipelineLifecycle::Running { delay_ms: None });
 
         let result = reconcile_config(Arc::new(SharedSystemState::default()), &current, &target);
         let ReconciliationResult::LiveUpdated(events) = result else {
@@ -369,17 +372,11 @@ mod tests {
 
     #[test]
     fn worker_turbo_policy_change_requires_restart() {
-        for (previous, requested) in [
-            (None, Some(false)),
-            (None, Some(true)),
-            (Some(true), Some(false)),
-            (Some(false), None),
-            (Some(true), None),
-        ] {
+        for (previous, requested) in [(false, true), (true, false)] {
             let mut current = config("TcpNode", None, None);
-            current.wabrix.workers[0].no_turbo = previous;
+            current.wabrix.workers[0].turbo = previous;
             let mut target = current.clone();
-            target.wabrix.workers[0].no_turbo = requested;
+            target.wabrix.workers[0].turbo = requested;
 
             assert!(matches!(
                 reconcile_config(Arc::new(SharedSystemState::default()), &current, &target),
@@ -390,7 +387,8 @@ mod tests {
 
     fn wasm_config() -> WabricksConfig {
         let mut current = config("WasmEngine", None, None);
-        current.pipelines[0].lifecycle_state = Some(PipelineLifecycle::RunningDelayed(2));
+        current.pipelines[0].lifecycle_state =
+            Some(PipelineLifecycle::Running { delay_ms: Some(2) });
         current.pipelines[0].nodes[0]
             .hot_args
             .insert("wasm_file_path".into(), "old.wasm".into());
@@ -423,7 +421,7 @@ mod tests {
                         .map(|(idx, node)| (node.id.clone(), idx))
                         .collect(),
                     // The workers have already completed their configured startup delay.
-                    lifecycle_state: Some(PipelineLifecycle::Running),
+                    lifecycle_state: Some(PipelineLifecycle::Running { delay_ms: None }),
                     poll_frequency: pipeline.poll_frequency,
                     ..HotPipelineConfig::default()
                 };
@@ -464,7 +462,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&old_inspector, &new_inspector));
         assert_eq!(
             new_inspector.lifecycle_state,
-            Some(PipelineLifecycle::Running)
+            Some(PipelineLifecycle::Running { delay_ms: None })
         );
         assert_eq!(new_inspector.startup_delay_ms, None);
         assert_eq!(new_inspector.delayed_start_at, None);
@@ -503,8 +501,8 @@ mod tests {
     #[test]
     fn explicit_lifecycle_change_applies_new_state_and_delay() {
         for desired in [
-            Some(PipelineLifecycle::RunningDelayed(5)),
-            Some(PipelineLifecycle::Running),
+            Some(PipelineLifecycle::Running { delay_ms: Some(5) }),
+            Some(PipelineLifecycle::Running { delay_ms: None }),
             Some(PipelineLifecycle::Paused),
             None,
         ] {
@@ -522,7 +520,9 @@ mod tests {
             assert!(events.is_empty());
             let hot = state.pipelines["p0"].load_full();
             match desired {
-                Some(PipelineLifecycle::RunningDelayed(delay_ms)) => {
+                Some(PipelineLifecycle::Running {
+                    delay_ms: Some(delay_ms),
+                }) => {
                     assert_eq!(hot.lifecycle_state, Some(PipelineLifecycle::Paused));
                     assert_eq!(hot.startup_delay_ms, Some(delay_ms));
                 }

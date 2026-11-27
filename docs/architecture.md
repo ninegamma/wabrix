@@ -337,39 +337,51 @@ Local returns also use SystemBus as a fallback if the local registry is unavaila
 
 The following is a schematic configuration excerpt, with omitted fields and routes; it is not a complete TOML configuration.
 
-```text
+```toml
+schema_version = 1
+
 [wabrix]
 # Both interfaces use same queue IDs
-xsk = [
-    { iface = "eth0", queues = [0, 1], umem = 0, ... },
-    { iface = "eth1", queues = [0, 1], umem = 0, ... },
-]
 
-[[pipelines]]
-name = "forward"
+[[wabrix.xsk]]
+iface = "eth0"
+queues = [0, 1]
+umem = 0
+# Other socket fields omitted.
+
+[[wabrix.xsk]]
+iface = "eth1"
+queues = [0, 1]
+umem = 0
+# Other socket fields omitted.
+
+[pipelines."forward"]
 workers = [0, 1]
-    [[pipelines.nodes]]
-    id = "rx_eth0"
-    type = "BatchRxNode"
-    args = { interface = "eth0", queues = [0, 1] }  # Takes RX component
+[pipelines."forward".nodes."rx_eth0"]
+type = "BatchRxNode"
+queues = [0, 1]
+[pipelines."forward".nodes."rx_eth0".args]
+interface = "eth0"  # Takes RX component
 
-    [[pipelines.nodes]]
-    id = "tx_eth1"
-    type = "BatchTxNode"
-    args = { interface = "eth1", queues = [0, 1] }  # Takes TX component
+[pipelines."forward".nodes."tx_eth1"]
+type = "BatchTxNode"
+queues = [0, 1]
+[pipelines."forward".nodes."tx_eth1".args]
+interface = "eth1"  # Takes TX component
 
-[[pipelines]]
-name = "reverse"
+[pipelines."reverse"]
 workers = [0, 1]
-    [[pipelines.nodes]]
-    id = "rx_eth1"
-    type = "BatchRxNode"
-    args = { interface = "eth1", queues = [0, 1] }  # Takes RX component
+[pipelines."reverse".nodes."rx_eth1"]
+type = "BatchRxNode"
+queues = [0, 1]
+[pipelines."reverse".nodes."rx_eth1".args]
+interface = "eth1"  # Takes RX component
 
-    [[pipelines.nodes]]
-    id = "tx_eth0"
-    type = "BatchTxNode"
-    args = { interface = "eth0", queues = [0, 1] }  # Takes TX component
+[pipelines."reverse".nodes."tx_eth0"]
+type = "BatchTxNode"
+queues = [0, 1]
+[pipelines."reverse".nodes."tx_eth0".args]
+interface = "eth0"  # Takes TX component
 ```
 
 Both pipelines can coexist because they access different rings of the same sockets.

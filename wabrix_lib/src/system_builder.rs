@@ -221,11 +221,8 @@ impl SystemBuilder {
             .collect();
 
         let partition_directory = SystemBus::partition_directory(&all_partitions)?;
-        let frame_partition_maps = SystemBus::frame_partition_maps(
-            &all_partitions,
-            &frame_counts,
-            &partition_counts,
-        )?;
+        let frame_partition_maps =
+            SystemBus::frame_partition_maps(&all_partitions, &frame_counts, &partition_counts)?;
         let system_bus = Arc::new(SystemBus {
             bus_senders: bus_senders.clone(),
             partition_directory,
@@ -482,7 +479,7 @@ impl SystemBuilder {
 
                 runners.push(runner);
             }
-            wabrix_system.worker_runners[worker_id] = Some((core_id, worker.no_turbo, runners));
+            wabrix_system.worker_runners[worker_id] = Some((core_id, worker.turbo, runners));
         }
 
         wabrix_system.control_rx = ctrl_rx;

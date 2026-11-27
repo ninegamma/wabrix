@@ -1,3 +1,5 @@
+schema_version = 1
+
 # Multi-interface, single UMEM configuration example
 # Demonstrates multiple NICs with one UMEM domain
 #
@@ -17,87 +19,113 @@
 
 [wabrix]
 # Interface declarations (descriptive only - queue count determined by xsk config)
-ifaces = [
-    { name = "enp2s0f0np0", rxd = 2048, txd = 2048 },
-    { name = "enp2s0f1np1", rxd = 2048, txd = 2048 }
-]
 
-umem = [
-    { id = 0, frame_size = 2048, frame_count = 32768, fq_size = 2048, cq_size = 2048, head_room = 128, partitions = 2 },
-]
+[wabrix.ifaces."enp2s0f0np0"]
+rxd = 2048
+txd = 2048
+
+[wabrix.ifaces."enp2s0f1np1"]
+rxd = 2048
+txd = 2048
+
+[wabrix.umem."0"]
+frame_size = 2048
+frame_count = 32768
+fq_size = 2048
+cq_size = 2048
+head_room = 128
+partitions = 2
 
 # --- XSK SOCKET CONFIG ---
 # XSK socket configuration (core affinity is derived from worker assignments)
-xsk = [
-    { iface = "enp2s0f0np0", queues = [0, 1], umem = 0, rxq_size = 2048, txq_size = 2048, zerocopy = true },
-    { iface = "enp2s0f1np1", queues = [0, 1], umem = 0, rxq_size = 2048, txq_size = 2048, zerocopy = true },
-]
+
+[[wabrix.xsk]]
+
+iface = "enp2s0f0np0"
+queues = [0, 1]
+umem = 0
+rxq_size = 2048
+txq_size = 2048
+zerocopy = true
+
+[[wabrix.xsk]]
+
+iface = "enp2s0f1np1"
+queues = [0, 1]
+umem = 0
+rxq_size = 2048
+txq_size = 2048
+zerocopy = true
 
 # --- WORKER & PARTITION ASSIGNMENT ---
 # Workers request specific partition quotas from the UMEMs.
 # The builder automatically pops the next available partition index for that UMEM.
-workers = [
-    { id = 0, core = 0, partitions = [ { umem = 0, count = 1 } ] },
-    { id = 1, core = 1, partitions = [ { umem = 0, count = 1 } ] }
-]
 
-[[pipelines]]
-name = "wire_f0_to_f1"
+[wabrix.workers."0"]
+core = 0
+[wabrix.workers."0".partitions."0"]
+count = 1
+
+[wabrix.workers."1"]
+core = 1
+[wabrix.workers."1".partitions."0"]
+count = 1
+
+[pipelines."wire_f0_to_f1"]
 workers = [0, 1]
 
-    # --- Node 1: Source ---
-    [[pipelines.nodes]]
-    id = "rx_source_0"
-    type = "BatchRxNode"
-    routes = ["ethertype_stats_01"]
-    queues = [0, 1]
-    args = { source_type = "xsk", interface = "enp2s0f0np0", batch_size= "64" }
+# --- Node 1: Source ---
+[pipelines."wire_f0_to_f1".nodes."rx_source_0"]
+type = "BatchRxNode"
+routes = ["ethertype_stats_01"]
+queues = [0, 1]
+[pipelines."wire_f0_to_f1".nodes."rx_source_0".args]
+source_type = "xsk"
+interface = "enp2s0f0np0"
+batch_size = 64
 
-    # --- Telemetry Node ---
-    [[pipelines.nodes]]
-    id = "ethertype_stats_01"
-    type = "TelemetryNode"
-    routes = ["tx_sink_1"]
+# --- Telemetry Node ---
+[pipelines."wire_f0_to_f1".nodes."ethertype_stats_01"]
+type = "TelemetryNode"
+routes = ["tx_sink_1"]
 
-    [pipelines.nodes.args]
-    algo = "ethertype"
-    buckets = "4"         # We expect 4 buckets (IPv4, IPv6, ARP, Other)
+[pipelines."wire_f0_to_f1".nodes."ethertype_stats_01".args]
+algo = "ethertype"
+buckets = 4         # We expect 4 buckets (IPv4, IPv6, ARP, Other)
 
-    # --- Node 2: Sink ---
-    [[pipelines.nodes]]
-    id = "tx_sink_1"
-    type = "BatchTxNode"
-    queues = [0, 1]
-    args = { sink_type = "xsk", interface = "enp2s0f1np1" }
+# --- Node 2: Sink ---
+[pipelines."wire_f0_to_f1".nodes."tx_sink_1"]
+type = "BatchTxNode"
+queues = [0, 1]
+[pipelines."wire_f0_to_f1".nodes."tx_sink_1".args]
+sink_type = "xsk"
+interface = "enp2s0f1np1"
 
-
-[[pipelines]]
-name = "wire_f1_to_f0"
+[pipelines."wire_f1_to_f0"]
 workers = [0, 1]
 
-    # --- Node 1: Source ---
-    [[pipelines.nodes]]
-    id = "rx_source_1"
-    type = "BatchRxNode"
-    routes = ["ethertype_stats_10"]
-    queues = [0, 1]
-    args = { source_type = "xsk", interface = "enp2s0f1np1"}
+# --- Node 1: Source ---
+[pipelines."wire_f1_to_f0".nodes."rx_source_1"]
+type = "BatchRxNode"
+routes = ["ethertype_stats_10"]
+queues = [0, 1]
+[pipelines."wire_f1_to_f0".nodes."rx_source_1".args]
+source_type = "xsk"
+interface = "enp2s0f1np1"
 
-    # --- Telemetry Node ---
-    [[pipelines.nodes]]
-    id = "ethertype_stats_10"
-    type = "TelemetryNode"
-    routes = ["tx_sink_0"]
+# --- Telemetry Node ---
+[pipelines."wire_f1_to_f0".nodes."ethertype_stats_10"]
+type = "TelemetryNode"
+routes = ["tx_sink_0"]
 
-    [pipelines.nodes.args]
-    algo = "ethertype"
-    buckets = "4"         # We expect 4 buckets (IPv4, IPv6, ARP, Other)
+[pipelines."wire_f1_to_f0".nodes."ethertype_stats_10".args]
+algo = "ethertype"
+buckets = 4         # We expect 4 buckets (IPv4, IPv6, ARP, Other)
 
-
-    # --- Node 2: Sink ---
-    [[pipelines.nodes]]
-    id = "tx_sink_0"
-    type = "BatchTxNode"
-    queues = [0, 1]
-    args = { sink_type = "xsk", interface = "enp2s0f0np0"}
-
+# --- Node 2: Sink ---
+[pipelines."wire_f1_to_f0".nodes."tx_sink_0"]
+type = "BatchTxNode"
+queues = [0, 1]
+[pipelines."wire_f1_to_f0".nodes."tx_sink_0".args]
+sink_type = "xsk"
+interface = "enp2s0f0np0"

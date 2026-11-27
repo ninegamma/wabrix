@@ -87,10 +87,13 @@ fn print_wabrix_section(path: &str) {
     for line in contents.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            if in_wabrix_section {
+            let is_wabrix_table = trimmed == "[wabrix]"
+                || trimmed.starts_with("[wabrix.")
+                || trimmed.starts_with("[[wabrix.");
+            if in_wabrix_section && !is_wabrix_table {
                 break;
             }
-            in_wabrix_section = trimmed == "[wabrix]";
+            in_wabrix_section = is_wabrix_table;
         }
         if in_wabrix_section {
             section.push(line);
@@ -522,9 +525,7 @@ async fn main() -> anyhow::Result<()> {
                     )
                     .context("Failed to setup BPF programs")?;
                 for iface in &mut current_config.wabrix.ifaces {
-                    if iface.rx_timestamp
-                        && !rx_timestamp_available_ifaces.contains(&iface.name)
-                    {
+                    if iface.rx_timestamp && !rx_timestamp_available_ifaces.contains(&iface.name) {
                         log::warn!(
                             "Hardware RX timestamp unavailable on {}; RX metadata will use TSC",
                             iface.name

@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.8.0] - Unreleased
+
+### Added
+
+- Added configurable packet metadata declarations, pipeline-level cache
+  allocation, and typed bindings for Wasm nodes.
+- Added hardware RX timestamp metadata with a TSC fallback, and environment
+  variable expansion for node argument paths ending in `_file_path`.
+
+### Changed
+
+- Standardized the TOML configuration on required schema version 1. Interfaces,
+  UMEMs, workers, pipelines, pipeline nodes, and worker partition requests use
+  keyed tables. XSK mappings remain an array of tables with an explicit `iface`
+  field and queue arrays; updated examples and documentation.
+- Replaced the worker `no_turbo` setting with `turbo`, which defaults to
+  `false`.
+- Moved TypeScript binding export from Wabrix core to `wabrix_ep`, keeping the
+  TypeScript derives on core types.
+- Updated `xsk-core` to 0.3.x and `zerocopy` to 0.8 from crates.io, and
+  adjusted dependency wiring for the standalone `wabrix_api` repository.
+
+### Fixed
+
+- Improved per-partition UMEM refill accounting and RX frame ownership.
+- Validated metadata field alignment, offsets, and validity bits when binding
+  metadata, and improved RX metadata accessors.
+
 ## [0.7.0] - 2026-11-08
 
 ### Changed

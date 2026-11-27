@@ -720,22 +720,3 @@ pub fn spawn_telemetry_ice(
     });
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-    use ts_rs::Config;
-
-    #[test]
-    fn check_env() {
-        println!("Exporting to: {:?}", std::env::var("TS_RS_EXPORT_DIR"));
-    }
-
-    #[test]
-    fn export_bindings() {
-        let config = Config::default().with_out_dir(PathBuf::from("../wabrix-ui/src/types/"));
-        // Force the base path to your UI folder
-        TMLiveStats::export_all(&config).expect("could not export type");
-    }
-}

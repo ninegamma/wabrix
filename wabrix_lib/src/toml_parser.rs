@@ -24,6 +24,7 @@ use wabrix_base::node_instance_id::NodeInstanceId;
 use wabrix_base::RuntimeUmemConfig;
 
 const NAPI_POLL_TIMEOUT_NS_LIMIT: u64 = 1_000_000_000;
+const CONFIG_SCHEMA_VERSION: u32 = 1;
 
 fn is_environment_variable_start(ch: char) -> bool {
     ch == '_' || ch.is_ascii_alphabetic()
@@ -100,6 +101,280 @@ fn expand_file_path_args(args: &mut HashMap<String, String>, context: &str) -> R
     Ok(())
 }
 
+fn check_interface_exists(name: &str) -> Result<()> {
+    #[cfg(test)]
+    {
+        // Unit tests validate configuration relationships without depending on
+        // host NICs or netlink permissions.
+        let _ = name;
+        Ok(())
+    }
+
+    #[cfg(not(test))]
+    {
+        let output = std::process::Command::new("ip")
+            .args(["link", "show", name])
+            .output()
+            .map_err(|error| anyhow!("Failed to check interface existence: {error}"))?;
+
+        if !output.status.success() {
+            return Err(anyhow!(
+                "Interface '{name}' defined in ifaces array does not exist on the system"
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn keyed_records_to_array(
+    table: &mut toml::map::Map<String, toml::Value>,
+    collection: &str,
+    identity: &str,
+    numeric_key: bool,
+) -> Result<()> {
+    let Some(value) = table.remove(collection) else {
+        return Ok(());
+    };
+    let toml::Value::Table(records) = value else {
+        return Err(anyhow!(
+            "`{collection}` must be a table keyed by `{identity}`"
+        ));
+    };
+
+    let mut values = Vec::with_capacity(records.len());
+    for (key, mut record) in records {
+        let fields = record
+            .as_table_mut()
+            .ok_or_else(|| anyhow!("`{collection}.{key}` must be a table"))?;
+        if fields.contains_key(identity) {
+            return Err(anyhow!(
+                "`{collection}.{key}` must not repeat its `{identity}` key"
+            ));
+        }
+        let identity_value = if numeric_key {
+            let id = key.parse::<i64>().map_err(|_| {
+                anyhow!("`{collection}` key `{key}` must be a non-negative integer")
+            })?;
+            if id < 0 {
+                return Err(anyhow!(
+                    "`{collection}` key `{key}` must be a non-negative integer"
+                ));
+            }
+            toml::Value::Integer(id)
+        } else {
+            toml::Value::String(key)
+        };
+        fields.insert(identity.to_string(), identity_value);
+        values.push(record);
+    }
+    table.insert(collection.to_string(), toml::Value::Array(values));
+    Ok(())
+}
+
+fn array_records_to_keyed_table(
+    table: &mut toml::map::Map<String, toml::Value>,
+    collection: &str,
+    identity: &str,
+    numeric_key: bool,
+) -> Result<()> {
+    let Some(value) = table.remove(collection) else {
+        return Ok(());
+    };
+    let toml::Value::Array(records) = value else {
+        return Err(anyhow!(
+            "internal `{collection}` configuration is not an array"
+        ));
+    };
+
+    let mut keyed = toml::map::Map::new();
+    for mut record in records {
+        let fields = record
+            .as_table_mut()
+            .ok_or_else(|| anyhow!("internal `{collection}` entry is not a table"))?;
+        let identity_value = fields
+            .remove(identity)
+            .ok_or_else(|| anyhow!("internal `{collection}` entry has no `{identity}`"))?;
+        let key = if numeric_key {
+            identity_value
+                .as_integer()
+                .filter(|id| *id >= 0)
+                .map(|id| id.to_string())
+                .ok_or_else(|| {
+                    anyhow!("internal `{collection}.{identity}` is not a non-negative integer")
+                })?
+        } else {
+            identity_value
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| anyhow!("internal `{collection}.{identity}` is not a string"))?
+        };
+        if keyed.insert(key.clone(), record).is_some() {
+            return Err(anyhow!("duplicate `{collection}` key `{key}`"));
+        }
+    }
+    table.insert(collection.to_string(), toml::Value::Table(keyed));
+    Ok(())
+}
+
+fn normalize_keyed_toml(value: &mut toml::Value) -> Result<()> {
+    let root = value
+        .as_table_mut()
+        .ok_or_else(|| anyhow!("configuration root must be a TOML table"))?;
+    if let Some(wabrix) = root.get_mut("wabrix") {
+        let wabrix = wabrix
+            .as_table_mut()
+            .ok_or_else(|| anyhow!("`wabrix` must be a TOML table"))?;
+        keyed_records_to_array(wabrix, "ifaces", "name", false)?;
+        keyed_records_to_array(wabrix, "umem", "id", true)?;
+        keyed_records_to_array(wabrix, "workers", "id", true)?;
+        normalize_worker_partitions(wabrix)?;
+    }
+    keyed_records_to_array(root, "pipelines", "name", false)?;
+    normalize_pipeline_nodes(root)?;
+    Ok(())
+}
+
+fn normalize_worker_partitions(wabrix: &mut toml::map::Map<String, toml::Value>) -> Result<()> {
+    let Some(workers) = wabrix.get_mut("workers") else {
+        return Ok(());
+    };
+    let workers = workers
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("internal `workers` collection is not an array"))?;
+    for (index, worker) in workers.iter_mut().enumerate() {
+        let worker = worker
+            .as_table_mut()
+            .ok_or_else(|| anyhow!("`workers` entry {index} must be a table"))?;
+        keyed_records_to_array(worker, "partitions", "umem", true)?;
+    }
+    Ok(())
+}
+
+fn partition_requests_to_keyed_table(
+    worker: &mut toml::map::Map<String, toml::Value>,
+) -> Result<()> {
+    let Some(value) = worker.remove("partitions") else {
+        return Ok(());
+    };
+    let toml::Value::Array(requests) = value else {
+        return Err(anyhow!(
+            "internal `partitions` configuration is not an array"
+        ));
+    };
+
+    let mut keyed: toml::map::Map<String, toml::Value> = toml::map::Map::new();
+    for mut request in requests {
+        let fields = request
+            .as_table_mut()
+            .ok_or_else(|| anyhow!("internal `partitions` entry is not a table"))?;
+        let umem = fields
+            .remove("umem")
+            .and_then(|value| value.as_integer())
+            .filter(|id| *id >= 0)
+            .ok_or_else(|| anyhow!("internal `partitions.umem` is not a non-negative integer"))?;
+        let key = umem.to_string();
+        if let Some(existing) = keyed.get_mut(&key) {
+            let existing_fields = existing
+                .as_table_mut()
+                .ok_or_else(|| anyhow!("internal `partitions.{key}` entry is not a table"))?;
+            let existing_count = existing_fields
+                .get("count")
+                .and_then(toml::Value::as_integer)
+                .ok_or_else(|| anyhow!("internal `partitions.{key}.count` is not an integer"))?;
+            let request_count = fields
+                .remove("count")
+                .and_then(|value| value.as_integer())
+                .ok_or_else(|| anyhow!("internal `partitions.count` is not an integer"))?;
+            let combined_count = existing_count
+                .checked_add(request_count)
+                .ok_or_else(|| anyhow!("combined partition count for UMEM {key} overflows"))?;
+            existing_fields.insert("count".to_string(), toml::Value::Integer(combined_count));
+        } else {
+            keyed.insert(key, request);
+        }
+    }
+    worker.insert("partitions".to_string(), toml::Value::Table(keyed));
+    Ok(())
+}
+
+fn normalize_pipeline_nodes(root: &mut toml::map::Map<String, toml::Value>) -> Result<()> {
+    let Some(pipelines) = root.get_mut("pipelines") else {
+        return Ok(());
+    };
+    let pipelines = pipelines
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("internal `pipelines` collection is not an array"))?;
+    for (index, pipeline) in pipelines.iter_mut().enumerate() {
+        let pipeline = pipeline
+            .as_table_mut()
+            .ok_or_else(|| anyhow!("`pipelines` entry {index} must be a table"))?;
+        keyed_records_to_array(pipeline, "nodes", "id", false)?;
+        if let Some(nodes) = pipeline
+            .get_mut("nodes")
+            .and_then(toml::Value::as_array_mut)
+        {
+            for (node_index, node) in nodes.iter_mut().enumerate() {
+                let node = node.as_table_mut().ok_or_else(|| {
+                    anyhow!("`pipelines` entry {index} node {node_index} must be a table")
+                })?;
+                keyed_records_to_array(node, "metadata", "key", false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn keyed_toml_value(mut value: toml::Value) -> Result<toml::Value> {
+    let root = value
+        .as_table_mut()
+        .ok_or_else(|| anyhow!("internal configuration root is not a table"))?;
+    if let Some(wabrix) = root.get_mut("wabrix") {
+        let wabrix = wabrix
+            .as_table_mut()
+            .ok_or_else(|| anyhow!("internal `wabrix` configuration is not a table"))?;
+        array_records_to_keyed_table(wabrix, "ifaces", "name", false)?;
+        array_records_to_keyed_table(wabrix, "umem", "id", true)?;
+        let workers = wabrix
+            .get_mut("workers")
+            .ok_or_else(|| anyhow!("internal `wabrix` configuration has no `workers`"))?;
+        let workers = workers
+            .as_array_mut()
+            .ok_or_else(|| anyhow!("internal `workers` configuration is not an array"))?;
+        for (index, worker) in workers.iter_mut().enumerate() {
+            let worker = worker
+                .as_table_mut()
+                .ok_or_else(|| anyhow!("internal `workers` entry {index} is not a table"))?;
+            partition_requests_to_keyed_table(worker)?;
+        }
+        array_records_to_keyed_table(wabrix, "workers", "id", true)?;
+    }
+    let pipelines = root
+        .get_mut("pipelines")
+        .ok_or_else(|| anyhow!("internal configuration has no `pipelines` collection"))?;
+    let pipelines = pipelines
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("internal `pipelines` collection is not an array"))?;
+    for (index, pipeline) in pipelines.iter_mut().enumerate() {
+        let pipeline = pipeline
+            .as_table_mut()
+            .ok_or_else(|| anyhow!("internal `pipelines` entry {index} is not a table"))?;
+        if let Some(nodes) = pipeline
+            .get_mut("nodes")
+            .and_then(toml::Value::as_array_mut)
+        {
+            for (node_index, node) in nodes.iter_mut().enumerate() {
+                let node = node.as_table_mut().ok_or_else(|| {
+                    anyhow!("internal `pipelines` entry {index} node {node_index} is not a table")
+                })?;
+                array_records_to_keyed_table(node, "metadata", "key", false)?;
+            }
+        }
+        array_records_to_keyed_table(pipeline, "nodes", "id", false)?;
+    }
+    array_records_to_keyed_table(root, "pipelines", "name", false)?;
+    Ok(value)
+}
+
 /// Persisted position of a single graph node, stored under [layout] in wabrix.toml.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct SavedPosition {
@@ -107,9 +382,11 @@ pub struct SavedPosition {
     pub y: f32,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq, TS)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
 #[ts(export_to = "WabricksConfig.ts")] // This "activates" the environment variable path
+#[serde(deny_unknown_fields)]
 pub struct WabricksConfig {
+    pub schema_version: u32,
     pub wabrix: WabricksSection,
     #[serde(default)]
     pub pipelines: Vec<PipelineConfig>,
@@ -119,7 +396,19 @@ pub struct WabricksConfig {
     pub layout: HashMap<String, SavedPosition>,
 }
 
+impl Default for WabricksConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            wabrix: WabricksSection::default(),
+            pipelines: Vec::new(),
+            layout: HashMap::new(),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
+#[serde(deny_unknown_fields)]
 pub struct WabricksSection {
     #[serde(default = "default_ifaces")]
     pub ifaces: Vec<InterfaceConfig>,
@@ -150,7 +439,7 @@ fn default_workers() -> Vec<WorkerConfig> {
         id: 0,
         core: 0,
         partitions: vec![PartitionRequest { umem: 0, count: 1 }],
-        no_turbo: None,
+        turbo: false,
     }]
 }
 
@@ -233,6 +522,7 @@ fn default_xsk_mappings() -> Vec<XskMapping> {
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
+#[serde(deny_unknown_fields)]
 pub struct InterfaceConfig {
     pub name: String,
     #[serde(default)]
@@ -266,6 +556,7 @@ pub struct InterfaceConfig {
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
+#[serde(deny_unknown_fields)]
 pub struct NapiConfig {
     /// Interface GRO flush timeout, in nanoseconds.
     #[serde(default = "default_flush_timeout_ns")]
@@ -276,6 +567,7 @@ pub struct NapiConfig {
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
+#[serde(deny_unknown_fields)]
 pub struct UmemConfig {
     /// umem_group_id
     pub id: usize,
@@ -294,6 +586,7 @@ fn default_partitions() -> u32 {
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
+#[serde(deny_unknown_fields)]
 pub struct XskMapping {
     pub iface: String,
     pub queues: Vec<u32>,
@@ -347,6 +640,7 @@ fn default_defer_irqs() -> u32 {
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
+#[serde(deny_unknown_fields)]
 pub struct PartitionRequest {
     /// umem_group_id
     pub umem: usize,
@@ -354,100 +648,34 @@ pub struct PartitionRequest {
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
+#[serde(deny_unknown_fields)]
 pub struct WorkerConfig {
     pub id: usize,
     pub core: usize,
     #[serde(default)]
     pub partitions: Vec<PartitionRequest>,
-    /// None preserves the current policy; true locks to base, false restores turbo-capable limits.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_bool_or_string"
-    )]
-    #[ts(optional)]
-    pub no_turbo: Option<bool>,
-}
-
-fn deserialize_optional_bool_or_string<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<bool>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum BoolOrString {
-        Bool(bool),
-        String(String),
-    }
-
-    match Option::<BoolOrString>::deserialize(deserializer)? {
-        Some(BoolOrString::Bool(value)) => Ok(Some(value)),
-        Some(BoolOrString::String(value)) => {
-            value.parse().map(Some).map_err(serde::de::Error::custom)
-        }
-        None => Ok(None),
-    }
+    /// Defaults to false, which locks the worker to base frequency.
+    #[serde(default)]
+    pub turbo: bool,
 }
 
 fn default_poll_frequency() -> u64 {
     1000
 }
 
-#[derive(Debug, Clone, PartialEq, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PipelineLifecycle {
-    Running,
-    RunningDelayed(u64),
+    Running {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delay_ms: Option<u64>,
+    },
     Paused,
     Stopping,
 }
 
-impl Serialize for PipelineLifecycle {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        match self {
-            Self::Running => serializer.serialize_str("Running"),
-            Self::RunningDelayed(delay_ms) => {
-                serializer.serialize_str(&format!("Running delay={delay_ms}"))
-            }
-            Self::Paused => serializer.serialize_str("Paused"),
-            Self::Stopping => serializer.serialize_str("Stopping"),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for PipelineLifecycle {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        match value.as_str() {
-            "Running" => Ok(Self::Running),
-            "Paused" => Ok(Self::Paused),
-            "Stopping" => Ok(Self::Stopping),
-            _ => {
-                if let Some(delay) = value.strip_prefix("Running delay=") {
-                    let delay_ms = delay.parse::<u64>().map_err(|_| {
-                        serde::de::Error::custom(format!(
-                            "invalid pipeline state '{value}': delay must be milliseconds"
-                        ))
-                    })?;
-                    Ok(Self::RunningDelayed(delay_ms))
-                } else {
-                    Err(serde::de::Error::custom(format!(
-                        "invalid pipeline state '{value}'"
-                    )))
-                }
-            }
-        }
-    }
-}
-
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
+#[serde(deny_unknown_fields)]
 pub struct PipelineConfig {
     pub name: String,
     pub workers: Vec<usize>,
@@ -456,7 +684,7 @@ pub struct PipelineConfig {
     pub poll_frequency: u64,
     // * Target operational state of the pipeline
     // * Parsed from TOML, falls back to None if omitted
-    #[serde(rename = "desired_state", alias = "lifecycle_state", default)]
+    #[serde(rename = "desired_state", default)]
     pub lifecycle_state: Option<PipelineLifecycle>,
 }
 
@@ -567,7 +795,9 @@ where
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
+#[serde(deny_unknown_fields)]
 pub struct NodeConfig {
+    /// Node identifier; keyed TOML uses it as the node table key.
     pub id: String,
     #[serde(rename = "type")]
     pub node_type: String,
@@ -780,7 +1010,7 @@ pub struct PipelineInstance {
 pub struct WorkerBuilderConfig {
     pub id: u32,      // The Worker ID (unique)
     pub core_id: u32, // The CPU Core to pin to
-    pub no_turbo: Option<bool>,
+    pub turbo: bool,
     pub pipelines: Vec<PipelineInstance>, // List of pipelines this worker runs
 }
 
@@ -792,7 +1022,9 @@ impl WabricksConfig {
     }
 
     pub fn from_toml_str(toml_str: &str) -> Result<Self> {
-        let mut config: WabricksConfig = toml::from_str(toml_str)?;
+        let mut toml_value: toml::Value = toml::from_str(toml_str)?;
+        normalize_keyed_toml(&mut toml_value)?;
+        let mut config: WabricksConfig = toml_value.try_into()?;
         for pipeline in &mut config.pipelines {
             for node in &mut pipeline.nodes {
                 let context = format!("pipeline `{}`, node `{}`", pipeline.name, node.id);
@@ -807,6 +1039,13 @@ impl WabricksConfig {
         config.validate()?;
         config.assign_metadata_bindings()?;
         Ok(config)
+    }
+
+    /// Serialize the in-memory configuration using the keyed TOML schema.
+    pub fn to_toml_string(&self) -> Result<String> {
+        let value = toml::Value::try_from(self)?;
+        let value = keyed_toml_value(value)?;
+        Ok(toml::to_string_pretty(&value)?)
     }
 
     /// sets the name of the interface for single i/f applications like ipblower
@@ -1020,7 +1259,7 @@ impl WabricksConfig {
                 id: worker_id,
                 core: base_core + worker_id,
                 partitions: vec![PartitionRequest { umem: 0, count: 1 }],
-                no_turbo: None,
+                turbo: false,
             };
             self.wabrix.workers.push(worker);
         }
@@ -1178,6 +1417,14 @@ impl WabricksConfig {
 
     /// Validate the configuration for consistency and correctness
     fn validate(&self) -> Result<()> {
+        if self.schema_version != CONFIG_SCHEMA_VERSION {
+            return Err(anyhow!(
+                "unsupported configuration schema version {}; expected {}",
+                self.schema_version,
+                CONFIG_SCHEMA_VERSION
+            ));
+        }
+
         let section = &self.wabrix;
 
         // 1. Validate that at least one of each component exists
@@ -1300,17 +1547,7 @@ impl WabricksConfig {
                 .unwrap_or(false);
 
             if !is_veth {
-                let output = std::process::Command::new("ip")
-                    .args(["link", "show", &iface_cfg.name])
-                    .output()
-                    .map_err(|e| anyhow!("Failed to check interface existence: {}", e))?;
-
-                if !output.status.success() {
-                    return Err(anyhow!(
-                        "Interface '{}' defined in ifaces array does not exist on the system",
-                        iface_cfg.name
-                    ));
-                }
+                check_interface_exists(&iface_cfg.name)?;
             } else {
                 // Validate veth-specific fields
                 if iface_cfg.peer.is_none() {
@@ -2281,7 +2518,7 @@ impl WabricksConfig {
                     system_builder.workers.push(WorkerBuilderConfig {
                         id: worker_id as u32,
                         core_id: worker_conf.core as u32, // Set affinity here
-                        no_turbo: worker_conf.no_turbo,
+                        turbo: worker_conf.turbo,
                         pipelines: Vec::new(),
                     });
                     system_builder.workers.len() - 1
@@ -2374,58 +2611,104 @@ impl WabricksConfig {
 #[cfg(test)]
 mod tests {
     use super::{NodeConfig, PipelineLifecycle, WabricksConfig, WorkerConfig};
-    use std::path::PathBuf;
-    use ts_rs::{Config, TS};
 
-    #[test]
-    fn check_env() {
-        println!("Exporting to: {:?}", std::env::var("TS_RS_EXPORT_DIR"));
+    fn parse_config_fixture(toml_str: &str) -> anyhow::Result<WabricksConfig> {
+        let mut value: toml::Value = toml::from_str(toml_str)?;
+        let root = value
+            .as_table_mut()
+            .ok_or_else(|| anyhow::anyhow!("fixture root must be a table"))?;
+        if let Some(wabrix) = root.get_mut("wabrix").and_then(toml::Value::as_table_mut) {
+            for (collection, identity, numeric_key) in [
+                ("ifaces", "name", false),
+                ("umem", "id", true),
+                ("workers", "id", true),
+            ] {
+                if matches!(wabrix.get(collection), Some(toml::Value::Table(_))) {
+                    super::keyed_records_to_array(wabrix, collection, identity, numeric_key)?;
+                }
+            }
+            if let Some(workers) = wabrix
+                .get_mut("workers")
+                .and_then(toml::Value::as_array_mut)
+            {
+                for worker in workers {
+                    let worker = worker
+                        .as_table_mut()
+                        .ok_or_else(|| anyhow::anyhow!("fixture worker must be a table"))?;
+                    if matches!(worker.get("partitions"), Some(toml::Value::Table(_))) {
+                        super::keyed_records_to_array(worker, "partitions", "umem", true)?;
+                    }
+                }
+            }
+        }
+        if matches!(root.get("pipelines"), Some(toml::Value::Table(_))) {
+            super::keyed_records_to_array(root, "pipelines", "name", false)?;
+        }
+        if let Some(pipelines) = root
+            .get_mut("pipelines")
+            .and_then(toml::Value::as_array_mut)
+        {
+            for pipeline in pipelines {
+                let pipeline = pipeline
+                    .as_table_mut()
+                    .ok_or_else(|| anyhow::anyhow!("fixture pipeline must be a table"))?;
+                if matches!(pipeline.get("nodes"), Some(toml::Value::Table(_))) {
+                    super::keyed_records_to_array(pipeline, "nodes", "id", false)?;
+                }
+                if let Some(nodes) = pipeline
+                    .get_mut("nodes")
+                    .and_then(toml::Value::as_array_mut)
+                {
+                    for node in nodes {
+                        let node = node
+                            .as_table_mut()
+                            .ok_or_else(|| anyhow::anyhow!("fixture node must be a table"))?;
+                        if matches!(node.get("metadata"), Some(toml::Value::Table(_))) {
+                            super::keyed_records_to_array(node, "metadata", "key", false)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(value.try_into()?)
     }
 
     #[test]
-    fn worker_no_turbo_distinguishes_missing_boolean_and_string_values() {
+    fn worker_turbo_defaults_to_false_and_round_trips() {
         for (setting, expected) in [
-            ("", None),
-            ("no_turbo = true", Some(true)),
-            ("no_turbo = false", Some(false)),
-            ("no_turbo = \"true\"", Some(true)),
-            ("no_turbo = \"false\"", Some(false)),
+            ("", false),
+            ("turbo = true", true),
+            ("turbo = false", false),
         ] {
             let worker: WorkerConfig =
                 toml::from_str(&format!("id = 0\ncore = 2\n{setting}\n")).unwrap();
-            assert_eq!(worker.no_turbo, expected);
+            assert_eq!(worker.turbo, expected);
             let serialized = toml::to_string(&worker).unwrap();
             let round_trip: WorkerConfig = toml::from_str(&serialized).unwrap();
-            assert_eq!(round_trip.no_turbo, expected);
-            assert_eq!(serialized.contains("no_turbo"), expected.is_some());
+            assert_eq!(round_trip.turbo, expected);
+            assert!(serialized.contains(&format!("turbo = {expected}")));
         }
         assert!(WabricksConfig::default()
             .wabrix
             .workers
             .iter()
-            .all(|worker| worker.no_turbo.is_none()));
+            .all(|worker| !worker.turbo));
     }
 
     #[test]
-    fn worker_no_turbo_rejects_invalid_values() {
+    fn worker_turbo_rejects_invalid_values() {
         for setting in ["\"invalid\"", "1"] {
             assert!(toml::from_str::<WorkerConfig>(&format!(
-                "id = 0\ncore = 2\nno_turbo = {setting}\n"
+                "id = 0\ncore = 2\nturbo = {setting}\n"
             ))
             .is_err());
         }
     }
 
     #[test]
-    fn export_bindings() {
-        let config = Config::default().with_out_dir(PathBuf::from("../wabrix-ui/src/types/"));
-        // Force the base path to your UI folder
-        WabricksConfig::export_all(&config).expect("could not export type");
-    }
-
-    #[test]
     fn test_duplicate_umem_id() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -2434,15 +2717,20 @@ mod tests {
                 { id = 0, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 },
                 { id = 0, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
-            xsk = [
-                { iface = "lo", queues = [0], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true }
-            ]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0]
+                umem = 0
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
+
             workers = [
                 { id = 0, core = 0 }
             ]
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         let result = config.validate();
         assert!(result.is_err());
         assert!(result
@@ -2454,6 +2742,7 @@ mod tests {
     #[test]
     fn test_desired_state_is_typed_enum() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -2461,32 +2750,37 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 8192, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
-            xsk = [
-                { iface = "lo", queues = [0], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true }
-            ]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0]
+                umem = 0
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
+
             workers = [
                 { id = 0, core = 0 }
             ]
 
-            [[pipelines]]
-            name = "main"
+            [pipelines."main"]
             workers = [0]
-            desired_state = "Paused"
+            [pipelines."main".desired_state]
+            mode = "paused"
 
-            [[pipelines.nodes]]
-            id = "drop"
+            [pipelines."main".nodes."drop"]
             type = "DropNode"
-            desired_state = "Running"
+            [pipelines."main".nodes."drop".desired_state]
+            mode = "running"
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         assert_eq!(
             config.pipelines[0].lifecycle_state,
             Some(PipelineLifecycle::Paused)
         );
         assert_eq!(
             config.pipelines[0].nodes[0].desired_state,
-            Some(PipelineLifecycle::Running)
+            Some(PipelineLifecycle::Running { delay_ms: None })
         );
     }
 
@@ -2560,11 +2854,22 @@ mod tests {
             state: PipelineLifecycle,
         }
 
-        let state = toml::from_str::<StateConfig>(r#"state = "Running delay=1000""#)
-            .unwrap()
-            .state;
+        let state = toml::from_str::<StateConfig>(
+            r#"
+                [state]
+                mode = "running"
+                delay_ms = 1000
+            "#,
+        )
+        .unwrap()
+        .state;
 
-        assert_eq!(state, PipelineLifecycle::RunningDelayed(1000));
+        assert_eq!(
+            state,
+            PipelineLifecycle::Running {
+                delay_ms: Some(1000)
+            }
+        );
     }
 
     #[test]
@@ -2575,13 +2880,20 @@ mod tests {
             state: PipelineLifecycle,
         }
 
-        let result = toml::from_str::<StateConfig>(r#"state = "Running delay=soon""#);
+        let result = toml::from_str::<StateConfig>(
+            r#"
+                [state]
+                mode = "running"
+                delay_ms = "soon"
+            "#,
+        );
         assert!(result.is_err());
     }
 
     #[test]
     fn test_invalid_desired_state_is_rejected() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -2589,26 +2901,32 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 8192, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
-            xsk = [
-                { iface = "lo", queues = [0], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true }
-            ]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0]
+                umem = 0
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
+
             workers = [
                 { id = 0, core = 0 }
             ]
 
-            [[pipelines]]
-            name = "main"
+            [pipelines."main"]
             workers = [0]
-            desired_state = "Offline"
+            [pipelines."main".desired_state]
+            mode = "offline"
         "#;
 
-        let result = toml::from_str::<WabricksConfig>(toml_str);
+        let result = parse_config_fixture(toml_str);
         assert!(result.is_err());
     }
 
     #[test]
     fn test_invalid_frame_size_not_power_of_two() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -2616,15 +2934,20 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2000, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
-            xsk = [
-                { iface = "lo", queues = [0], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true }
-            ]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0]
+                umem = 0
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
+
             workers = [
                 { id = 0, core = 0 }
             ]
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         let result = config.validate();
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("power of 2"));
@@ -2633,6 +2956,7 @@ mod tests {
     #[test]
     fn test_nonexistent_interface_reference() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -2640,15 +2964,20 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
-            xsk = [
-                { iface = "eth1", queues = [0], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true }
-            ]
+            [[wabrix.xsk]]
+            iface = "eth1"
+                queues = [0]
+                umem = 0
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
+
             workers = [
                 { id = 0, core = 0 }
             ]
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         let result = config.validate();
         assert!(result.is_err());
         let err_msg = result.unwrap_err().to_string();
@@ -2662,6 +2991,7 @@ mod tests {
     #[test]
     fn test_nonexistent_umem_reference() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -2669,15 +2999,20 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
-            xsk = [
-                { iface = "lo", queues = [0], umem = 1, rxq_size = 1024, txq_size = 1024, zerocopy = true }
-            ]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0]
+                umem = 1
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
+
             workers = [
                 { id = 0, core = 0 }
             ]
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         let result = config.validate();
         assert!(result.is_err());
         assert!(result
@@ -2689,6 +3024,7 @@ mod tests {
     #[test]
     fn test_invalid_rxq_size_not_power_of_two() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -2696,15 +3032,20 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
-            xsk = [
-                { iface = "lo", queues = [0], umem = 0, rxq_size = 1000, txq_size = 1024, zerocopy = true }
-            ]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0]
+                umem = 0
+                rxq_size = 1000
+                txq_size = 1024
+                zerocopy = true
+
             workers = [
                 { id = 0, core = 0 }
             ]
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         let result = config.validate();
         assert!(result.is_err());
         assert!(result
@@ -2716,6 +3057,7 @@ mod tests {
     #[test]
     fn test_head_room_exceeds_frame_size() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -2723,15 +3065,20 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 2048 }
             ]
-            xsk = [
-                { iface = "lo", queues = [0], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true }
-            ]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0]
+                umem = 0
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
+
             workers = [
                 { id = 0, core = 0 }
             ]
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         let result = config.validate();
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("head_room"));
@@ -2740,6 +3087,7 @@ mod tests {
     #[test]
     fn test_mixed_umem_config() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 4096, txd = 4096 }
@@ -2748,10 +3096,23 @@ mod tests {
                 { id = 0, frame_size = 2048, frame_count = 8192, fq_size = 4096, cq_size = 4096, head_room = 128 },
                 { id = 1, frame_size = 2048, frame_count = 8192, fq_size = 4096, cq_size = 4096, head_room = 128 }
             ]
-            xsk = [
-                { iface = "lo", queues = [0, 1], umem = 0, rxq_size = 4096, txq_size = 4096, zerocopy = true },
-                { iface = "lo", queues = [2, 3], umem = 1, rxq_size = 4096, txq_size = 4096, zerocopy = true }
-            ]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0, 1]
+                umem = 0
+                rxq_size = 4096
+                txq_size = 4096
+                zerocopy = true
+
+            [[wabrix.xsk]]
+
+            iface = "lo"
+                queues = [2, 3]
+                umem = 1
+                rxq_size = 4096
+                txq_size = 4096
+                zerocopy = true
+
             workers = [
                 { id = 0, core = 0 },
                 { id = 1, core = 1 },
@@ -2760,7 +3121,7 @@ mod tests {
             ]
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         // Verify we have 2 UMEM domains
         assert_eq!(config.wabrix.umem.len(), 2);
 
@@ -2771,6 +3132,7 @@ mod tests {
     #[test]
     fn test_empty_queues_list() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -2778,15 +3140,20 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
-            xsk = [
-                { iface = "lo", queues = [], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true }
-            ]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = []
+                umem = 0
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
+
             workers = [
                 { id = 0, core = 0 }
             ]
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         let result = config.validate();
         assert!(result.is_err());
         // XSK validation happens before worker validation, so empty queues error comes first
@@ -2799,6 +3166,7 @@ mod tests {
     #[test]
     fn test_empty_workers_list() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -2806,13 +3174,18 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
-            xsk = [
-                { iface = "lo", queues = [0], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true }
-            ]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0]
+                umem = 0
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
+
             workers = []
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         let result = config.validate();
         assert!(result.is_err());
         assert!(result
@@ -2824,6 +3197,7 @@ mod tests {
     #[test]
     fn test_duplicate_queue_assignment_different_workers() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -2831,42 +3205,41 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
-            xsk = [
-                { iface = "lo", queues = [0, 1], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true }
-            ]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0, 1]
+                umem = 0
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
+
             workers = [
                 { id = 0, core = 0 },
                 { id = 1, core = 1 }
             ]
 
-            [[pipelines]]
-            name = "pipeline_a"
+            [pipelines."pipeline_a"]
             workers = [0]
-                [[pipelines.nodes]]
-                id = "rx_a"
+                [pipelines."pipeline_a".nodes."rx_a"]
                 type = "BatchRxNode"
-                next = "drop_a"
+                routes = ["drop_a"]
                 queues = [0]
                 args = { interface = "lo" }
-                [[pipelines.nodes]]
-                id = "drop_a"
+                [pipelines."pipeline_a".nodes."drop_a"]
                 type = "DropNode"
 
-            [[pipelines]]
-            name = "pipeline_b"
+            [pipelines."pipeline_b"]
             workers = [1]
-                [[pipelines.nodes]]
-                id = "rx_b"
+                [pipelines."pipeline_b".nodes."rx_b"]
                 type = "BatchRxNode"
-                next = "drop_b"
+                routes = ["drop_b"]
                 queues = [0]
                 args = { interface = "lo" }
-                [[pipelines.nodes]]
-                id = "drop_b"
+                [pipelines."pipeline_b".nodes."drop_b"]
                 type = "DropNode"
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         let result = config.validate();
         assert!(result.is_err());
         let err_msg = result.unwrap_err().to_string();
@@ -2880,6 +3253,7 @@ mod tests {
         // This should be allowed: same queue used by same worker in different pipelines
         // (though unusual, it's technically valid if both pipelines are scheduled on same worker)
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -2887,41 +3261,41 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 65536, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
-            xsk = [
-                { iface = "lo", queues = [0, 1], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true }
-            ]
-            workers = [
-                { id = 0, core = 0, partitions = [ { umem = 0, count = 1 }]  }
-            ]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0, 1]
+                umem = 0
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
 
-            [[pipelines]]
-            name = "pipeline_a"
+            [wabrix.workers."0"]
+            core = 0
+[wabrix.workers."0".partitions."0"]
+            count = 1
+
+            [pipelines."pipeline_a"]
             workers = [0]
-                [[pipelines.nodes]]
-                id = "rx_a"
+                [pipelines."pipeline_a".nodes."rx_a"]
                 type = "BatchRxNode"
-                next = "drop_a"
+                routes = ["drop_a"]
                 queues = [0]
                 args = { interface = "lo" }
-                [[pipelines.nodes]]
-                id = "drop_a"
+                [pipelines."pipeline_a".nodes."drop_a"]
                 type = "DropNode"
 
-            [[pipelines]]
-            name = "pipeline_b"
+            [pipelines."pipeline_b"]
             workers = [0]
-                [[pipelines.nodes]]
-                id = "rx_b"
+                [pipelines."pipeline_b".nodes."rx_b"]
                 type = "BatchRxNode"
-                next = "drop_b"
+                routes = ["drop_b"]
                 queues = [0]
                 args = { interface = "lo" }
-                [[pipelines.nodes]]
-                id = "drop_b"
+                [pipelines."pipeline_b".nodes."drop_b"]
                 type = "DropNode"
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         let result = config.validate();
         assert!(result.is_ok());
     }
@@ -2940,13 +3314,20 @@ mod tests {
         // Verify we have 3 pipelines
         assert_eq!(config.pipelines.len(), 3, "Should have 3 pipelines");
 
-        // Verify pipeline names
-        assert_eq!(config.pipelines[0].name, "l2_reflector");
-        assert_eq!(config.pipelines[1].name, "drop_if_0");
-        assert_eq!(config.pipelines[2].name, "drop_if_1");
+        // Keyed pipeline tables do not promise declaration order.
+        for expected_name in ["l2_reflector", "drop_if_0", "drop_if_1"] {
+            assert!(config
+                .pipelines
+                .iter()
+                .any(|pipeline| pipeline.name == expected_name));
+        }
 
-        // Verify first pipeline has correct structure
-        let l2_reflector = &config.pipelines[0];
+        // Verify the named pipeline has the expected structure.
+        let l2_reflector = config
+            .pipelines
+            .iter()
+            .find(|pipeline| pipeline.name == "l2_reflector")
+            .unwrap();
         assert_eq!(
             l2_reflector.workers,
             vec![0, 1],
@@ -2996,7 +3377,11 @@ mod tests {
         );
 
         // Verify drop_if_1 pipeline with 4 workers
-        let drop_if_1 = &config.pipelines[2];
+        let drop_if_1 = config
+            .pipelines
+            .iter()
+            .find(|pipeline| pipeline.name == "drop_if_1")
+            .unwrap();
         assert_eq!(
             drop_if_1.workers,
             vec![2, 2, 2, 2],
@@ -3046,6 +3431,7 @@ mod tests {
     #[test]
     fn test_partition_requests_valid() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -3054,16 +3440,30 @@ mod tests {
                 { id = 0, frame_size = 2048, frame_count = 16384, fq_size = 4096, cq_size = 4096, head_room = 128, partitions = 4 },
                 { id = 1, frame_size = 4096, frame_count = 8192, fq_size = 2048, cq_size = 2048, head_room = 256, partitions = 2 }
             ]
-            xsk = [
-                { iface = "lo", queues = [0, 1], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true }
-            ]
-            workers = [
-                { id = 0, core = 0, partitions = [ { umem = 0, count = 2 }, { umem = 1, count = 1 } ] },
-                { id = 1, core = 1, partitions = [ { umem = 0, count = 2 }, { umem = 1, count = 1 } ] }
-            ]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0, 1]
+                umem = 0
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
+
+            [wabrix.workers."0"]
+            core = 0
+[wabrix.workers."0".partitions."0"]
+            count = 2
+[wabrix.workers."0".partitions."1"]
+            count = 1
+
+            [wabrix.workers."1"]
+            core = 1
+[wabrix.workers."1".partitions."0"]
+            count = 2
+[wabrix.workers."1".partitions."1"]
+            count = 1
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         assert!(config.validate().is_ok());
 
         // Verify partition requests were parsed correctly
@@ -3077,6 +3477,7 @@ mod tests {
     #[test]
     fn test_partition_requests_exceed_available() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -3084,15 +3485,21 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 16384, fq_size = 4096, cq_size = 4096, head_room = 128, partitions = 4 }
             ]
-            xsk = [
-                { iface = "lo", queues = [0], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true }
-            ]
-            workers = [
-                { id = 0, core = 0, partitions = [ { umem = 0, count = 5 } ] }
-            ]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0]
+                umem = 0
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
+
+            [wabrix.workers."0"]
+            core = 0
+[wabrix.workers."0".partitions."0"]
+            count = 5
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         let result = config.validate();
         assert!(result.is_err());
         assert!(result
@@ -3104,6 +3511,7 @@ mod tests {
     #[test]
     fn test_partition_requests_total_exceeds_available() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -3111,16 +3519,26 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 16384, fq_size = 4096, cq_size = 4096, head_room = 128, partitions = 4 }
             ]
-            xsk = [
-                { iface = "lo", queues = [0, 1], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true }
-            ]
-            workers = [
-                { id = 0, core = 0, partitions = [ { umem = 0, count = 3 } ] },
-                { id = 1, core = 1, partitions = [ { umem = 0, count = 2 } ] }
-            ]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0, 1]
+                umem = 0
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
+
+            [wabrix.workers."0"]
+            core = 0
+[wabrix.workers."0".partitions."0"]
+            count = 3
+
+            [wabrix.workers."1"]
+            core = 1
+[wabrix.workers."1".partitions."0"]
+            count = 2
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         let result = config.validate();
         assert!(result.is_err());
         assert!(result
@@ -3132,6 +3550,7 @@ mod tests {
     #[test]
     fn test_partition_requests_nonexistent_umem() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -3139,15 +3558,21 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 16384, fq_size = 4096, cq_size = 4096, head_room = 128, partitions = 4 }
             ]
-            xsk = [
-                { iface = "lo", queues = [0], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true }
-            ]
-            workers = [
-                { id = 0, core = 0, partitions = [ { umem = 1, count = 2 } ] }
-            ]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0]
+                umem = 0
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
+
+            [wabrix.workers."0"]
+            core = 0
+[wabrix.workers."0".partitions."1"]
+            count = 2
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         let result = config.validate();
         assert!(result.is_err());
         assert!(result
@@ -3159,6 +3584,7 @@ mod tests {
     #[test]
     fn test_partition_requests_zero_count() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -3166,15 +3592,21 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 16384, fq_size = 4096, cq_size = 4096, head_room = 128, partitions = 4 }
             ]
-            xsk = [
-                { iface = "lo", queues = [0], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true }
-            ]
-            workers = [
-                { id = 0, core = 0, partitions = [ { umem = 0, count = 0 } ] }
-            ]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0]
+                umem = 0
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
+
+            [wabrix.workers."0"]
+            core = 0
+[wabrix.workers."0".partitions."0"]
+            count = 0
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         let result = config.validate();
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("has count = 0"));
@@ -3212,6 +3644,7 @@ mod tests {
     #[test]
     fn test_umem_partitions_not_power_of_two_valid() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -3219,21 +3652,27 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 18432, fq_size = 4096, cq_size = 4096, head_room = 128, partitions = 3 }
             ]
-            xsk = [
-                { iface = "lo", queues = [0], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true }
-            ]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0]
+                umem = 0
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
+
             workers = [
                 { id = 0, core = 0 }
             ]
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         assert!(config.validate().is_ok());
     }
 
     #[test]
     fn test_umem_partitions_zero() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -3241,15 +3680,20 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 16384, fq_size = 4096, cq_size = 4096, head_room = 128, partitions = 0 }
             ]
-            xsk = [
-                { iface = "lo", queues = [0], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true }
-            ]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0]
+                umem = 0
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
+
             workers = [
                 { id = 0, core = 0 }
             ]
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         let result = config.validate();
         assert!(result.is_err());
         assert!(result
@@ -3261,6 +3705,7 @@ mod tests {
     #[test]
     fn test_umem_partitions_power_of_two_valid() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -3268,15 +3713,21 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 16384, fq_size = 4096, cq_size = 4096, head_room = 128, partitions = 8 }
             ]
-            xsk = [
-                { iface = "lo", queues = [0], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true }
-            ]
-            workers = [
-                { id = 0, core = 0, partitions = [ { umem = 0, count = 4 } ] }
-            ]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0]
+                umem = 0
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
+
+            [wabrix.workers."0"]
+            core = 0
+[wabrix.workers."0".partitions."0"]
+            count = 4
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         assert!(config.validate().is_ok());
     }
 
@@ -3286,6 +3737,7 @@ mod tests {
     fn wasm_umem_pipeline_toml(gen_umem: usize, wasm_umem: usize) -> String {
         format!(
             r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 {{ name = "lo", rxd = 2048, txd = 2048 }}
@@ -3294,32 +3746,33 @@ mod tests {
                 {{ id = 0, frame_size = 2048, frame_count = 65536, fq_size = 1024, cq_size = 1024, head_room = 128 }},
                 {{ id = 1, frame_size = 2048, frame_count = 65536, fq_size = 1024, cq_size = 1024, head_room = 128 }}
             ]
-            xsk = [
-                {{ iface = "lo", queues = [0], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true }}
-            ]
-            workers = [{{ id = 0, core = 0 }}]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0]
+                umem = 0
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
 
-            [[pipelines]]
-            name = "test_pipeline"
+            [wabrix.workers."0"]
+            core = 0
+
+            [pipelines."test_pipeline"]
             workers = [0]
-                [[pipelines.nodes]]
-                id = "gen"
+                [pipelines."test_pipeline".nodes."gen"]
                 type = "PacketGenerator"
-                next = "wasm"
+                routes = ["wasm"]
                 args = {{ umem = "{gen_umem}", pps = 100 }}
 
-                [[pipelines.nodes]]
-                id = "wasm"
+                [pipelines."test_pipeline".nodes."wasm"]
                 type = "WasmEngine"
                 routes = ["drop1", "drop2"]
                 args = {{ umem = "{wasm_umem}", wasm_file_path = "dummy.wasm" }}
 
-                [[pipelines.nodes]]
-                id = "drop1"
+                [pipelines."test_pipeline".nodes."drop1"]
                 type = "DropNode"
 
-                [[pipelines.nodes]]
-                id = "drop2"
+                [pipelines."test_pipeline".nodes."drop2"]
                 type = "DropNode"
         "#
         )
@@ -3328,7 +3781,7 @@ mod tests {
     #[test]
     fn test_wasm_engine_upstream_umem_match_is_accepted() {
         let toml_str = wasm_umem_pipeline_toml(0, 0);
-        let config: WabricksConfig = toml::from_str(&toml_str).unwrap();
+        let config = parse_config_fixture(&toml_str).unwrap();
         assert!(config.validate().is_ok(), "identical umem should be valid");
     }
 
@@ -3336,6 +3789,7 @@ mod tests {
     fn test_wasm_engine_upstream_batchrx_umem_match_is_accepted() {
         // XSK binds "lo" to umem 0; WasmEngine also uses umem 0 → valid.
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
             ifaces = [
                 { name = "lo", rxd = 2048, txd = 2048 }
@@ -3343,36 +3797,39 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
-            xsk = [
-                { iface = "lo", queues = [0], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true }
-            ]
-            workers = [{ id = 0, core = 0, partitions = [{ umem = 0, count = 1 }] }]
+            [[wabrix.xsk]]
+            iface = "lo"
+                queues = [0]
+                umem = 0
+                rxq_size = 1024
+                txq_size = 1024
+                zerocopy = true
 
-            [[pipelines]]
-            name = "test_pipeline"
+            [wabrix.workers."0"]
+            core = 0
+[wabrix.workers."0".partitions."0"]
+            count = 1
+
+            [pipelines."test_pipeline"]
             workers = [0]
-                [[pipelines.nodes]]
-                id = "rx"
+                [pipelines."test_pipeline".nodes."rx"]
                 type = "BatchRxNode"
-                next = "wasm"
+                routes = ["wasm"]
                 queues = [0]
                 args = { interface = "lo" }
 
-                [[pipelines.nodes]]
-                id = "wasm"
+                [pipelines."test_pipeline".nodes."wasm"]
                 type = "WasmEngine"
                 routes = ["drop1", "drop2"]
                 args = { umem = "0", wasm_file_path = "dummy.wasm" }
 
-                [[pipelines.nodes]]
-                id = "drop1"
+                [pipelines."test_pipeline".nodes."drop1"]
                 type = "DropNode"
 
-                [[pipelines.nodes]]
-                id = "drop2"
+                [pipelines."test_pipeline".nodes."drop2"]
                 type = "DropNode"
         "#;
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         assert!(
             config.validate().is_ok(),
             "matching umem via XSK lookup should be valid"
@@ -3385,11 +3842,11 @@ mod tests {
         // BatchRxNode (UMEM 0) -> FastParserNode -> WasmEngine (UMEM 1)
         // The validation must traverse FastParserNode and catch the 0 -> 1 mismatch.
         let toml_str = r#"
+        schema_version = 1
         [wabrix]
-        ifaces = [ { name = "lo" } ]
+        [wabrix.ifaces."lo"]
 
-        [[wabrix.umem]]
-        id = 0
+        [wabrix.umem."0"]
         frame_size = 2048
         frame_count = 65536
         fq_size = 512
@@ -3397,8 +3854,7 @@ mod tests {
         head_room = 128
         partitions = 1
 
-        [[wabrix.umem]]
-        id = 1
+        [wabrix.umem."1"]
         frame_size = 2048
         frame_count = 65536
         fq_size = 512
@@ -3407,6 +3863,7 @@ mod tests {
         partitions = 1
 
         [[wabrix.xsk]]
+
         iface = "lo"
         queues = [0]
         umem = 0
@@ -3414,33 +3871,32 @@ mod tests {
         txq_size = 512
         zerocopy = true
 
-        [[wabrix.workers]]
-        id = 0
+        [wabrix.workers."0"]
         core = 0
-        partitions = [{ umem = 0, count = 1 }, { umem = 1, count = 1 }]
+[wabrix.workers."0".partitions."0"]
+        count = 1
 
-        [[pipelines]]
-        name = "test_pipe"
+[wabrix.workers."0".partitions."1"]
+        count = 1
+
+        [pipelines."test_pipe"]
         workers = [0]
 
-        [[pipelines.nodes]]
-        id = "rx"
+        [pipelines."test_pipe".nodes."rx"]
         type = "BatchRxNode"
         routes = ["parser"]
         queues = [0]
-        [pipelines.nodes.args]
+        [pipelines."test_pipe".nodes."rx".args]
         interface = "lo"
 
-        [[pipelines.nodes]]
-        id = "parser"
+        [pipelines."test_pipe".nodes."parser"]
         type = "FastParserNode"
         routes = ["wasm"]
-        [pipelines.nodes.args]
+        [pipelines."test_pipe".nodes."parser".args]
 
-        [[pipelines.nodes]]
-        id = "wasm"
+        [pipelines."test_pipe".nodes."wasm"]
         type = "WasmEngine"
-        [pipelines.nodes.args]
+        [pipelines."test_pipe".nodes."wasm".args]
         umem = "1"
         "#;
 
@@ -3466,44 +3922,81 @@ mod tests {
     #[test]
     fn test_interface_check_configs_resolution() {
         let toml_str = r#"
+            schema_version = 1
             [wabrix]
-            ifaces = [
-                { name = "enp2s0f0np0", rxd = 8096, txd = 8096, irq_core = 8 },
-                { name = "enp2s0f1np1", rxd = 8096, txd = 8096, irq_core = 3, napi = { flush_timeout_ns = 60000, defer_irqs = 1024 } }
-            ]
-            umem = [
-                { id = 0, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 },
-                { id = 1, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 }
-            ]
-            xsk = [
-                { iface = "enp2s0f0np0", queues = [0], umem = 0, rxq_size = 1024, txq_size = 1024, zerocopy = true },
-                { iface = "enp2s0f1np1", queues = [0], umem = 1, rxq_size = 1024, txq_size = 1024, zerocopy = true, poll_mode = "napi_busy_poll", napi_poll_timeout_ns = 2050, busy_poll_ns = 3000, busy_poll_budget = 1024 }
-            ]
-            workers = [
-                { id = 0, core = 2, partitions = [{ umem = 0, count = 1 }] },
-                { id = 1, core = 3, partitions = [{ umem = 1, count = 1 }] }
-            ]
+            [wabrix.ifaces."enp2s0f0np0"]
+            rxd = 8096
+            txd = 8096
+            irq_core = 8
 
-            [[pipelines]]
-            name = "gen_pipe"
+            [wabrix.ifaces."enp2s0f1np1"]
+            rxd = 8096
+            txd = 8096
+            irq_core = 3
+[wabrix.ifaces."enp2s0f1np1".napi]
+            flush_timeout_ns = 60000
+            defer_irqs = 1024
+            [wabrix.umem."0"]
+            frame_size = 2048
+            frame_count = 4096
+            fq_size = 1024
+            cq_size = 1024
+            head_room = 128
+
+            [wabrix.umem."1"]
+            frame_size = 2048
+            frame_count = 4096
+            fq_size = 1024
+            cq_size = 1024
+            head_room = 128
+
+            [[wabrix.xsk]]
+
+            iface = "enp2s0f0np0"
+            queues = [0]
+            umem = 0
+            rxq_size = 1024
+            txq_size = 1024
+            zerocopy = true
+
+            [[wabrix.xsk]]
+
+            iface = "enp2s0f1np1"
+            queues = [0]
+            umem = 1
+            rxq_size = 1024
+            txq_size = 1024
+            zerocopy = true
+            poll_mode = "napi_busy_poll"
+            napi_poll_timeout_ns = 2050
+            busy_poll_ns = 3000
+            busy_poll_budget = 1024
+            [wabrix.workers."0"]
+            core = 2
+[wabrix.workers."0".partitions."0"]
+            count = 1
+
+            [wabrix.workers."1"]
+            core = 3
+[wabrix.workers."1".partitions."1"]
+            count = 1
+
+            [pipelines."gen_pipe"]
             workers = [0]
-                [[pipelines.nodes]]
-                id = "tx_sink"
+                [pipelines."gen_pipe".nodes."tx_sink"]
                 type = "BatchTxNode"
                 queues = [0]
                 args = { interface = "enp2s0f0np0", sink_type = "xsk" }
 
-            [[pipelines]]
-            name = "inspect_pipe"
+            [pipelines."inspect_pipe"]
             workers = [1]
-                [[pipelines.nodes]]
-                id = "rx_source"
+                [pipelines."inspect_pipe".nodes."rx_source"]
                 type = "BatchRxNode"
                 queues = [0]
                 args = { interface = "enp2s0f1np1" }
         "#;
 
-        let config: WabricksConfig = toml::from_str(toml_str).unwrap();
+        let config = parse_config_fixture(toml_str).unwrap();
         let checks = config.interface_check_configs();
         assert_eq!(checks.len(), 2);
         assert_eq!(config.wabrix.xsk[0].napi_poll_timeout_ns, 20_000);

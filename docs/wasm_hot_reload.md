@@ -18,19 +18,25 @@ workers as an `UpdateConfiguration` control event. `effective_arg` checks
 place. For live updates, putting it in `hot_args` makes its role clear:
 
 ```toml
-[[pipelines.nodes]]
-id = "filter"
+schema_version = 1
+[pipelines.reload_demo]
+workers = [0]
+[pipelines.reload_demo.nodes."filter"]
 type = "WasmEngine"
 routes = ["allow", "drop"]
-args = { umem = "0" }
-hot_args = { wasm_file_path = "/opt/wabrix/policies/filter-v1.wasm" }
+[pipelines.reload_demo.nodes."filter".args]
+umem = 0
+[pipelines.reload_demo.nodes."filter".hot_args]
+wasm_file_path = "/opt/wabrix/policies/filter-v1.wasm"
 ```
 
 To deploy a new version, first place the replacement component at a new path,
 then change the configured path and apply the target configuration:
 
 ```toml
-hot_args = { wasm_file_path = "/opt/wabrix/policies/filter-v2.wasm" }
+schema_version = 1
+[pipelines.reload_demo.nodes."filter".hot_args]
+wasm_file_path = "/opt/wabrix/policies/filter-v2.wasm"
 ```
 
 For example, apply the file with the running CLI's `apply <file.toml>` command.

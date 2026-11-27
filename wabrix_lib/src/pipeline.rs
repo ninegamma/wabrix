@@ -15,7 +15,7 @@ pub(crate) use crate::{BatchRx, BatchTx};
 use crossbeam_channel::Receiver;
 use separator::Separatable;
 use wabrix_api::helpers::parse_suffixed_number;
-use wabrix_api::{StandardOpcode, RX_TIMESTAMP_METADATA_KEY, MAX_BATCH_SIZE};
+use wabrix_api::{StandardOpcode, MAX_BATCH_SIZE, RX_TIMESTAMP_METADATA_KEY};
 use wabrix_base::common::formatting::PreciseSeparator;
 use wabrix_base::frame_registry::{set_tsc_frequency, set_worker_frame_registry};
 use wabrix_base::node_instance_id::NodeInstanceId;
@@ -36,7 +36,7 @@ const WORKER_FIFO_PRIORITY: i32 = 50;
 
 fn operational_state_payload(state: &PipelineLifecycle) -> u8 {
     match state {
-        PipelineLifecycle::Running | PipelineLifecycle::RunningDelayed(_) => 1,
+        PipelineLifecycle::Running { .. } => 1,
         PipelineLifecycle::Paused | PipelineLifecycle::Stopping => 0,
     }
 }
@@ -653,7 +653,6 @@ impl PipelineFactory {
                     Box::new(FastParserNode::new(my_id.clone(), next_id))
                 }
 
-
                 // === 7. Wasm Engine ===
                 #[cfg(feature = "wasm")]
                 "WasmEngine" => {
@@ -812,9 +811,9 @@ impl PipelineFactory {
 
         // Store the fully-populated hot config now that all nodes have been initialised.
         let (lifecycle_state, startup_delay_ms) = match pipeline_instance.desired_state.as_ref() {
-            Some(PipelineLifecycle::RunningDelayed(delay_ms)) => {
-                (Some(PipelineLifecycle::Paused), Some(*delay_ms))
-            }
+            Some(PipelineLifecycle::Running {
+                delay_ms: Some(delay_ms),
+            }) => (Some(PipelineLifecycle::Paused), Some(*delay_ms)),
             state => (state.cloned(), None),
         };
         pipeline_rcu.store(Arc::new(HotPipelineConfig {
@@ -1088,7 +1087,8 @@ impl PipelineRunner {
                     }
                     Some(deadline) if Instant::now() >= deadline => {
                         let mut running = (*hot).clone();
-                        running.lifecycle_state = Some(PipelineLifecycle::Running);
+                        running.lifecycle_state =
+                            Some(PipelineLifecycle::Running { delay_ms: None });
                         running.startup_delay_ms = None;
                         running.delayed_start_at = None;
                         self.pipeline_rcu.store(Arc::new(running));
@@ -1521,7 +1521,7 @@ fn cpu_seconds(cycles: u64, tsc_frequency: u64) -> String {
 /// JoinHandle that resolves to aggregated statistics
 pub struct WorkerPipelineSpawnConfig {
     pub core_id: CoreId,
-    pub no_turbo: Option<bool>,
+    pub turbo: bool,
     pub frame_registry: wabrix_base::frame_registry::FrameRegistry,
     pub shutdown: Arc<AtomicBool>,
     pub workers_completed: Arc<AtomicUsize>,
@@ -1540,7 +1540,7 @@ pub fn spawn_worker_pipelines(
 ) -> tokio::task::JoinHandle<Result<Vec<PipelineStats>, String>> {
     let WorkerPipelineSpawnConfig {
         core_id,
-        no_turbo,
+        turbo,
         mut frame_registry,
         shutdown,
         workers_completed,
@@ -1584,26 +1584,20 @@ pub fn spawn_worker_pipelines(
             );
         }
 
-        match no_turbo {
-            Some(true) => {
-                if let Err(error) = wabrix_base::system::lock_cpu_frequency_at_base(core_id.id) {
-                    log::warn!(
-                        "Worker CPU {} requested no_turbo, but its frequency could not be locked at base: {}",
-                        core_id.id,
-                        error
-                    );
-                }
+        if turbo {
+            if let Err(error) = wabrix_base::system::enable_cpu_turbo(core_id.id) {
+                log::warn!(
+                    "Worker CPU {} requested turbo, but its frequency limits could not be restored: {}",
+                    core_id.id,
+                    error
+                );
             }
-            Some(false) => {
-                if let Err(error) = wabrix_base::system::enable_cpu_turbo(core_id.id) {
-                    log::warn!(
-                        "Worker CPU {} requested turbo, but its frequency limits could not be restored: {}",
-                        core_id.id,
-                        error
-                    );
-                }
-            }
-            None => {}
+        } else if let Err(error) = wabrix_base::system::lock_cpu_frequency_at_base(core_id.id) {
+            log::warn!(
+                "Worker CPU {} uses the default turbo=false policy, but its frequency could not be locked at base: {}",
+                core_id.id,
+                error
+            );
         }
 
         let worker_id = if !runners.is_empty() {

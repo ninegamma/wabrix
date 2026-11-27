@@ -1532,7 +1532,7 @@ mod tests {
         try_enable_cpu_turbo(policy.path()).unwrap();
         assert_eq!(policy.limits(), (800_000, 5_600_000));
 
-        // An explicit no_turbo request can still pin the policy back to base.
+        // An explicit turbo=false request can still pin the policy back to base.
         set_cpu_frequency_limits(policy.path(), 3_400_000, 3_400_000).unwrap();
         assert_eq!(policy.limits(), (3_400_000, 3_400_000));
     }

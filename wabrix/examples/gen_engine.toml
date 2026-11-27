@@ -1,115 +1,146 @@
+schema_version = 1
+
 [wabrix]
-ifaces= [
-    { name = "enp2s0f0np0", rxd = 8160, txd = 8160, irq_core = 5 },
-    { name = "enp2s0f1np1", rxd = 8160, txd = 8160, irq_core = 5 },
-]
-umem= [
-    { id = 0, frame_size = 2048, frame_count = 524288, fq_size = 32768, cq_size = 32768, head_room = 128, partitions = 2 },
-    { id = 1, frame_size = 2048, frame_count = 524288, fq_size = 32768, cq_size = 32768, head_room = 128, partitions = 2 },
-]
-xsk= [
-    { iface = "enp2s0f0np0", queues = [0, 1], umem = 0, rxq_size = 16384, txq_size = 16384, zerocopy = true, xdp_mode = "auto" },
-    { iface = "enp2s0f1np1", queues = [0], umem = 1, rxq_size = 16384, txq_size = 16384, zerocopy = true, xdp_mode = "auto" },
-#    { iface = "enp2s0f1np1", queues = [1], umem = 1, rxq_size = 16384, txq_size = 16384, zerocopy = true, xdp_mode = "auto" },
-]
-workers= [
-    { id = 0, core = 2, partitions = [{ umem = 0, count = 1 }] },
-    { id = 1, core = 3, partitions = [{ umem = 0, count = 1 }] },
-    { id = 2, core = 4, partitions = [{ umem = 1, count = 1 }] },
-]
+
+[wabrix.ifaces."enp2s0f0np0"]
+rxd = 8160
+txd = 8160
+irq_core = 5
+
+[wabrix.ifaces."enp2s0f1np1"]
+rxd = 8160
+txd = 8160
+irq_core = 5
+
+[wabrix.umem."0"]
+frame_size = 2048
+frame_count = 524288
+fq_size = 32768
+cq_size = 32768
+head_room = 128
+partitions = 2
+
+[wabrix.umem."1"]
+frame_size = 2048
+frame_count = 524288
+fq_size = 32768
+cq_size = 32768
+head_room = 128
+partitions = 2
+
+[[wabrix.xsk]]
+
+iface = "enp2s0f0np0"
+queues = [0, 1]
+umem = 0
+rxq_size = 16384
+txq_size = 16384
+zerocopy = true
+xdp_mode = "auto"
+
+[[wabrix.xsk]]
+
+iface = "enp2s0f1np1"
+queues = [0]
+umem = 1
+rxq_size = 16384
+txq_size = 16384
+zerocopy = true
+xdp_mode = "auto"
+
+[wabrix.workers."0"]
+core = 2
+[wabrix.workers."0".partitions."0"]
+count = 1
+
+[wabrix.workers."1"]
+core = 3
+[wabrix.workers."1".partitions."0"]
+count = 1
+
+[wabrix.workers."2"]
+core = 4
+[wabrix.workers."2".partitions."1"]
+count = 1
 
 # ===================================================================
 # PIPELINE: generator
 # ===================================================================
-[[pipelines]]
-name = "generator_pipe"
+[pipelines."generator_pipe"]
 workers = [0, 1]
 poll_frequency = 20000
-# Target lifecycle state for this pipeline
-# Valid values: "Running", "Paused",
-desired_state = "Running delay=1000"
+[pipelines."generator_pipe".desired_state]
+mode = "running"
+delay_ms = 1000
 
-[[pipelines.nodes]]
-id = "generator_engine"
+[pipelines."generator_pipe".nodes."generator_engine"]
 type = "WasmEngine"
 routes = ["tx_sink_0", "drop", "drop"]
-# Node-level state override
-desired_state = "Running"
-# batch_size_variance is an absolute +/- frame count; batch_size + variance must fit MAX_BATCH_SIZE.
-args= { umem = "0", batch_size = "512", batch_size_variance = "128" }
-hot_args= { wasm_file_path = "$HOME/wabrix_prj/wabrix_plugins/target/wasm32-wasip2/release/generator_engine.wasm" }
+[pipelines."generator_pipe".nodes."generator_engine".desired_state]
+mode = "running"
 
-[pipelines.nodes.node_data]
+[pipelines."generator_pipe".nodes."generator_engine".node_data]
 prot = "UDP"
 dst_ip = "10.10.10.31"
 src_mac = "44:49:88:06:63:38"
 dst_mac = "44:49:88:06:63:39"
 src_ip = "10.10.10.222"
 
-[pipelines.nodes.hot_node_data]
+[pipelines."generator_pipe".nodes."generator_engine".hot_node_data]
 syn_limit = "500M"
 generation_rate = "8500K"
+# batch_size_variance is an absolute +/- frame count; batch_size + variance must fit MAX_BATCH_SIZE.
+[pipelines."generator_pipe".nodes."generator_engine".args]
+umem = 0
+batch_size = 512
+batch_size_variance = 128
+[pipelines."generator_pipe".nodes."generator_engine".hot_args]
+wasm_file_path = "$HOME/wabrix_prj/wabrix_plugins/target/wasm32-wasip2/release/generator_engine.wasm"
 
-[[pipelines.nodes]]
-id = "tx_sink_0"
+[pipelines."generator_pipe".nodes."tx_sink_0"]
 type = "BatchTxNode"
 routes = []
 queues = [0, 1]
-args= { interface = "enp2s0f0np0", sink_type = "xsk" }
-hot_args= {}
+[pipelines."generator_pipe".nodes."tx_sink_0".args]
+interface = "enp2s0f0np0"
+sink_type = "xsk"
 
-[[pipelines.nodes]]
-id = "drop"
+[pipelines."generator_pipe".nodes."drop"]
 type = "DropNode"
 routes = []
-args= {}
-hot_args= {}
 
-
-[[pipelines]]
-name = "inspector_pipe"
+[pipelines."inspector_pipe"]
 workers = [2]
 poll_frequency = 0
-# Target lifecycle state for this pipeline
-# Valid values: "Running", "Paused",
-desired_state = "Running"
+[pipelines."inspector_pipe".desired_state]
+mode = "running"
 
-[[pipelines.nodes]]
-id = "rx_source"
+[pipelines."inspector_pipe".nodes."rx_source"]
 type = "BatchRxNode"
 routes = ["rx_parser"]
 queues = [0]
-args= { interface = "enp2s0f1np1", batch_size = "512" }
-hot_args= {}
+[pipelines."inspector_pipe".nodes."rx_source".args]
+interface = "enp2s0f1np1"
+batch_size = 512
 
-[[pipelines.nodes]]
-id = "rx_parser"
+[pipelines."inspector_pipe".nodes."rx_parser"]
 type = "FastParserNode"
 routes = ["inspector"]
-args= {}
-hot_args= {}
 
-[[pipelines.nodes]]
-id = "inspector"
+[pipelines."inspector_pipe".nodes."inspector"]
 type = "WasmEngine"
 routes = ["drop", "drop", "drop"]
-# Node-level state override
-desired_state = "Running"
-args= { umem = 1, wasm_file_path = "$HOME/wabrix_prj/wabrix_plugins/target/wasm32-wasip2/release/inspector_engine.wasm" }
-hot_args= {}
+[pipelines."inspector_pipe".nodes."inspector".desired_state]
+mode = "running"
 
-[pipelines.nodes.node_data]
+[pipelines."inspector_pipe".nodes."inspector".node_data]
 src_ip = "10.10.10.31"
 src_mac = "44:49:88:06:63:39"
 dst_mac = "44:49:88:06:63:38"
+[pipelines."inspector_pipe".nodes."inspector".args]
+umem = 1
+wasm_file_path = "$HOME/wabrix_prj/wabrix_plugins/target/wasm32-wasip2/release/inspector_engine.wasm"
 
-[pipelines.nodes.hot_node_data]
-
-
-
-[[pipelines.nodes]]
-id = "drop"
+[pipelines."inspector_pipe".nodes."drop"]
 type = "DropNode"
 routes = []
-args= {}
-hot_args= {}
