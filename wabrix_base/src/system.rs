@@ -617,6 +617,49 @@ pub fn check_irq_affinity(worker_core: usize, interface: &str) {
     check_interface_irq_affinity(&iface, &[worker_core]);
 }
 
+/// Find the IRQ vectors owned by a network interface.
+///
+/// Drivers such as mlx5 name their vectors by PCI address in
+/// `/proc/interrupts`, so they do not contain the interface name. The
+/// interface's `msi_irqs` sysfs directory provides the device-to-IRQ mapping;
+/// matching `/proc/interrupts` remains a fallback for drivers and legacy
+/// interrupts that do expose the interface name there.
+fn interface_irq_numbers(interface: &str) -> Vec<u32> {
+    let mut irq_numbers = Vec::new();
+    let msi_irqs_path = format!("/sys/class/net/{}/device/msi_irqs", interface);
+
+    if let Ok(entries) = fs::read_dir(msi_irqs_path) {
+        for entry in entries.flatten() {
+            if let Some(irq_number) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            {
+                irq_numbers.push(irq_number);
+            }
+        }
+    }
+
+    if let Ok(interrupts) = fs::read_to_string("/proc/interrupts") {
+        for line in interrupts.lines() {
+            if !line.contains(interface) {
+                continue;
+            }
+
+            if let Some(irq_number) = line
+                .split_once(':')
+                .and_then(|(number, _)| number.trim().parse::<u32>().ok())
+            {
+                irq_numbers.push(irq_number);
+            }
+        }
+    }
+
+    irq_numbers.sort_unstable();
+    irq_numbers.dedup();
+    irq_numbers
+}
+
 pub fn check_interface_irq_affinity(iface: &InterfaceCheckConfig, all_worker_cores: &[usize]) {
     let configured_irq_core_mismatch = iface.poll_mode == "napi_busy_poll"
         && iface.irq_core.is_some_and(|irq_core| {
@@ -679,74 +722,68 @@ pub fn check_interface_irq_affinity(iface: &InterfaceCheckConfig, all_worker_cor
         }
     }
 
-    // 2. /proc/interrupts and smp_affinity_list check
-    if let Ok(interrupts) = fs::read_to_string("/proc/interrupts") {
-        let mut found_irq = false;
+    // 2. Check discovered device IRQs and their smp_affinity_list values.
+    let irq_numbers = interface_irq_numbers(&iface.name);
+    if !irq_numbers.is_empty() {
         let mut b_warn = false;
-        for line in interrupts.lines() {
-            if line.contains(&iface.name) {
-                found_irq = true;
-                let irq_num = line.split(':').next().unwrap_or("").trim();
-                let affinity_path = format!("/proc/irq/{}/smp_affinity_list", irq_num);
+        for irq_num in irq_numbers {
+            let affinity_path = format!("/proc/irq/{}/smp_affinity_list", irq_num);
 
-                if let Ok(affinity) = fs::read_to_string(&affinity_path) {
-                    let allowed_cpus = parse_cpu_list(affinity.trim());
+            if let Ok(affinity) = fs::read_to_string(&affinity_path) {
+                let allowed_cpus = parse_cpu_list(affinity.trim());
 
-                    if iface.poll_mode == "napi_busy_poll" {
-                        for &serving_core in &iface.serving_worker_cores {
-                            if !configured_irq_core_mismatch
-                                && !allowed_cpus.contains(&serving_core)
-                            {
-                                warn!(
-                                    "⚠️  IRQ MISMATCH: Interface {} (IRQ {}) is in napi_busy_poll mode, but is NOT allowed on serving worker core {} (affinity: {})!",
-                                    iface.name, irq_num, serving_core, affinity.trim()
-                                );
-                                if let Some(target_core) = iface.irq_core {
-                                    warn!("   (IRQ affinity will be corrected to core {} during interface configuration).", target_core);
-                                } else {
-                                    warn!("   Check your 'irqaffinity' or /proc/irq/ settings.");
-                                }
-                                b_warn = true;
+                if iface.poll_mode == "napi_busy_poll" {
+                    for &serving_core in &iface.serving_worker_cores {
+                        if !configured_irq_core_mismatch && !allowed_cpus.contains(&serving_core) {
+                            warn!(
+                                "⚠️  IRQ MISMATCH: Interface {} (IRQ {}) is in napi_busy_poll mode, but is NOT allowed on serving worker core {} (affinity: {})!",
+                                iface.name, irq_num, serving_core, affinity.trim()
+                            );
+                            if let Some(target_core) = iface.irq_core {
+                                warn!("   (IRQ affinity will be corrected to core {} during interface configuration).", target_core);
+                            } else {
+                                warn!("   Check your 'irqaffinity' or /proc/irq/ settings.");
                             }
+                            b_warn = true;
                         }
+                    }
 
-                        for &worker_core in all_worker_cores {
-                            if !iface.serving_worker_cores.is_empty()
-                                && !iface.serving_worker_cores.contains(&worker_core)
-                                && allowed_cpus.contains(&worker_core)
-                            {
-                                warn!(
-                                    "⚠️  IRQ CONFLICT: Interface {} (IRQ {}) is allowed on worker core {} (which does not serve this interface)!",
-                                    iface.name, irq_num, worker_core
-                                );
-                                if let Some(target_core) = iface.irq_core {
-                                    warn!("   (IRQ affinity will be corrected to core {} during interface configuration).", target_core);
-                                } else {
-                                    warn!("   Check your 'irqaffinity' or /proc/irq/ settings.");
-                                }
-                                b_warn = true;
+                    for &worker_core in all_worker_cores {
+                        if !iface.serving_worker_cores.is_empty()
+                            && !iface.serving_worker_cores.contains(&worker_core)
+                            && allowed_cpus.contains(&worker_core)
+                        {
+                            warn!(
+                                "⚠️  IRQ CONFLICT: Interface {} (IRQ {}) is allowed on worker core {} (which does not serve this interface)!",
+                                iface.name, irq_num, worker_core
+                            );
+                            if let Some(target_core) = iface.irq_core {
+                                warn!("   (IRQ affinity will be corrected to core {} during interface configuration).", target_core);
+                            } else {
+                                warn!("   Check your 'irqaffinity' or /proc/irq/ settings.");
                             }
+                            b_warn = true;
                         }
-                    } else {
-                        for &worker_core in all_worker_cores {
-                            if allowed_cpus.contains(&worker_core) {
-                                warn!(
-                                    "⚠️  IRQ CONFLICT: Interface {} (IRQ {}) is allowed on worker core {}!",
-                                    iface.name, irq_num, worker_core
-                                );
-                                if let Some(target_core) = iface.irq_core {
-                                    warn!("   (IRQ affinity will be corrected to core {} during interface configuration).", target_core);
-                                } else {
-                                    warn!("   Check your 'irqaffinity' or /proc/irq/ settings.");
-                                }
-                                b_warn = true;
+                    }
+                } else {
+                    for &worker_core in all_worker_cores {
+                        if allowed_cpus.contains(&worker_core) {
+                            warn!(
+                                "⚠️  IRQ CONFLICT: Interface {} (IRQ {}) is allowed on worker core {}!",
+                                iface.name, irq_num, worker_core
+                            );
+                            if let Some(target_core) = iface.irq_core {
+                                warn!("   (IRQ affinity will be corrected to core {} during interface configuration).", target_core);
+                            } else {
+                                warn!("   Check your 'irqaffinity' or /proc/irq/ settings.");
                             }
+                            b_warn = true;
                         }
                     }
                 }
             }
         }
-        if found_irq && !b_warn && !configured_irq_core_mismatch {
+        if !b_warn && !configured_irq_core_mismatch {
             info!("✓ No IRQ conflicts found for {}.", iface.name);
         }
     }
@@ -829,44 +866,40 @@ pub fn set_irq_affinity(interface: &str, core: usize) -> Result<(), std::io::Err
 
     info!("Setting IRQ affinity for {} to core {}...", interface, core);
 
-    if let Ok(interrupts) = fs::read_to_string("/proc/interrupts") {
-        let mut irq_count = 0;
+    let irq_numbers = interface_irq_numbers(interface);
+    let mut irq_count = 0;
 
-        for line in interrupts.lines() {
-            if line.contains(interface) {
-                let irq_num = line.split(':').next().unwrap_or("").trim();
-                let affinity_path = format!("/proc/irq/{}/smp_affinity_list", irq_num);
+    for irq_num in irq_numbers {
+        let affinity_path = format!("/proc/irq/{}/smp_affinity_list", irq_num);
 
-                // Set the affinity using shell command to ensure proper permissions
-                let output = Command::new("sh")
-                    .arg("-c")
-                    .arg(format!(
-                        "echo {} | sudo tee {} > /dev/null",
-                        core, affinity_path
-                    ))
-                    .output()?;
+        // Set the affinity using shell command to ensure proper permissions
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "echo {} | sudo tee {} > /dev/null",
+                core, affinity_path
+            ))
+            .output()?;
 
-                if output.status.success() {
-                    info!(
-                        "✓ Set IRQ {} ({}) affinity to core {}",
-                        irq_num, interface, core
-                    );
-                    irq_count += 1;
-                } else {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    warn!("Failed to set IRQ {} affinity: {}", irq_num, stderr);
-                }
-            }
-        }
-
-        if irq_count == 0 {
-            warn!("No IRQs found for interface {}", interface);
-        } else {
+        if output.status.success() {
             info!(
-                "✓ Set {} IRQ(s) for {} to core {}",
-                irq_count, interface, core
+                "✓ Set IRQ {} ({}) affinity to core {}",
+                irq_num, interface, core
             );
+            irq_count += 1;
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            warn!("Failed to set IRQ {} affinity: {}", irq_num, stderr);
         }
+    }
+
+    if irq_count == 0 {
+        warn!("No IRQs found for interface {}", interface);
+    } else {
+        info!(
+            "✓ Set {} IRQ(s) for {} to core {}",
+            irq_count, interface, core
+        );
     }
 
     Ok(())

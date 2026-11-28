@@ -302,6 +302,9 @@ pub enum Directive {
     /// The batch has been split (e.g., by a Router).
     /// The Vec contains (next node index, sub-batch).
     Split(Vec<(NodeIndex, Batch)>),
+    /// Keep the batch and resume at this node on the next worker iteration.
+    /// The scheduler suspends ingress and packet-producing timers until it drains.
+    Retry(NodeIndex),
     /// The batch reached a sink (TX) or was fully dropped.
     Stop,
 }

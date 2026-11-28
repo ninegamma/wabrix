@@ -539,9 +539,8 @@ impl WasmEngine {
         // for the entire call window (write → WASM call → read).
         unsafe {
             let m = &mut *mailbox_ptr;
-            let src = batch.as_ptr() as *const Pdu;
-            for i in 0..len {
-                m.pdus[i].w = (*src.add(i)).w.clone();
+            for (dst, src) in m.pdus[..len].iter_mut().zip(batch.iter()) {
+                dst.w = src.w;
             }
         }
         let status = self
@@ -621,9 +620,8 @@ impl WasmEngine {
         // SAFETY: WASM call returned; we have exclusive access to the mailbox again.
         unsafe {
             let m = &*mailbox_ptr;
-            let dst = batch.as_mut_ptr() as *mut Pdu;
-            for i in 0..len {
-                (*dst.add(i)).w = m.pdus[i].w.clone();
+            for (dst, src) in batch.iter_mut().zip(&m.pdus[..len]) {
+                dst.w = src.w;
             }
         }
         // ==========================================

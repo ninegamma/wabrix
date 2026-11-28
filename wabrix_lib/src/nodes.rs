@@ -5,8 +5,8 @@ use std::arch::x86_64::_rdtsc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use ts_rs::TS;
-use wabrix_base::interface::batch::Batch;
 use wabrix_api::{MetadataU64Binding, RX_TIMESTAMP_METADATA_KEY};
+use wabrix_base::interface::batch::Batch;
 
 /// Node argument that opts into the built-in RX timestamp field.
 pub(crate) const RX_TIMESTAMP_ARG: &str = "rx_timestamp";
@@ -278,6 +278,7 @@ pub struct BatchTxNode {
     id: NodeId,
     tx_sink: Box<dyn BatchTx + Send>,
     sent_packets: u64,
+    tx_error_active: bool,
     #[cfg(feature = "profiling")]
     total_cycles: u64,
 }
@@ -293,6 +294,7 @@ impl BatchTxNode {
             id,
             tx_sink,
             sent_packets: 0,
+            tx_error_active: false,
             #[cfg(feature = "profiling")]
             total_cycles: 0,
         }
@@ -313,41 +315,36 @@ impl Node for BatchTxNode {
         // We must call transmit_batch() so the underlying XSocket can read the
         // hardware Completion Queue (CQ) and free the previous frames!
 
-        // Attempt transmission
-        // The sink is responsible for:
-        // - Checking ring capacity (nb_free)
-        // - Creating descriptors
-        // - Consuming (removing) successful packets from the batch
-        let result = match self.tx_sink.transmit_batch(batch) {
+        // Make one bounded attempt. Keeping the suffix in the runner avoids
+        // copies/allocations and lets other pipelines and control work run
+        // between retries instead of spinning indefinitely inside this node.
+        let offered = batch.len();
+        match self.tx_sink.transmit_batch(batch) {
             Ok(sent_count) => {
-                self.sent_packets += sent_count as u64;
-                // Telemetry (optional)
+                self.tx_error_active = false;
                 log::trace!("Node {}: Sent {} packets", self.id, sent_count);
-
-                // 3. Handle Partial Sends / Congestion
-                // If sent_count < original batch.len(), the remaining packets
-                // match the "Tail Drop" behavior.
-                //
-                // For performance reasons we bulk drop here:
-                // Instantly recycle all tail-dropped packets in ~5 cycles!
-                batch.bulk_drop();
-                Directive::Stop
             }
-            Err(e) => {
-                // 4. Handle Errors (e.g., Driver down, Ring broken)
-                warn!(
-                    "Node {}: TX Error on sink {}: {}",
-                    self.id,
-                    self.tx_sink.sink_id(),
-                    e
-                );
-
-                // Explicitly clear to ensure resources are returned immediately
-                // rather than waiting for Scheduler cleanup.
-                batch.clear();
-
-                Directive::Stop
+            Err(error) => {
+                // Log once per error episode so an unavailable NIC cannot
+                // turn cooperative retries into synchronous logging overhead.
+                if !self.tx_error_active {
+                    warn!(
+                        "Node {}: TX Error on sink {} (retaining unsent packets): {}",
+                        self.id,
+                        self.tx_sink.sink_id(),
+                        error
+                    );
+                }
+                self.tx_error_active = true;
             }
+        }
+        // A wakeup may fail after submission. The sink has already removed
+        // NIC-owned packets, so count those even when it returned an error.
+        self.sent_packets += offered.saturating_sub(batch.len()) as u64;
+        let result = if batch.is_empty() {
+            Directive::Stop
+        } else {
+            Directive::Retry((&self.id).into())
         };
 
         #[cfg(feature = "profiling")]
@@ -357,6 +354,17 @@ impl Node for BatchTxNode {
         }
 
         result
+    }
+
+    fn requires_timers(&self) -> bool {
+        true
+    }
+
+    fn poll_timers(&mut self, batch: &mut Batch, _current_tsc: u64) -> Directive {
+        // The runner provides an empty batch at timer boundaries. Reusing the
+        // normal sink path reclaims completions after the final generated burst
+        // without an extra buffer, allocation, or a busy-loop maintenance scan.
+        self.process(batch)
     }
 
     #[inline]

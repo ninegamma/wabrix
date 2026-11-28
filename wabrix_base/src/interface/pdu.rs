@@ -76,7 +76,7 @@ impl Drop for Pdu {
             if !registry_ptr.is_null() {
                 let registry = &mut *registry_ptr;
 
-                if registry.worker_id == (self.worker_id() as usize) {
+                if registry.worker_id == self.worker_id() {
                     // We are on the owning thread! Bypass the return queue entirely.
                     // Return the memory instantly to the local stash.
                     trace!(
@@ -93,7 +93,7 @@ impl Drop for Pdu {
             // We must route the release command via the bus.
             // 3. Route the frame back to its owner using the worker's SPSC sender.
             // We ignore SendError (e.g., if the channel is full or disconnected on shutdown).
-            if bus.bus_senders[self.worker_id() as usize]
+            if bus.bus_senders[self.worker_id()]
                 .push(frame_token)
                 .is_err()
             {
@@ -249,7 +249,7 @@ impl Pdu {
                     log::error!("Cannot retain frame from inactive UMEM group {}", umem_id);
                 } else {
                     let frame_token = self.to_frame_token();
-                    let owner = self.worker_id() as usize;
+                    let owner = self.worker_id();
                     if let Some(queue) = bus.bus_senders.get(owner) {
                         if queue.push(frame_token.with_retain_command()).is_err() {
                             log::error!(
@@ -271,7 +271,7 @@ impl Pdu {
         // 2. Clone the metadata.
         // Note: HeaderStack.clone() is cheap (it copies pointers, not data).
         Pdu {
-            w: self.w.clone(),
+            w: self.w,
             system_bus: self.system_bus, // Both PDUs point to the same bus
         }
     }

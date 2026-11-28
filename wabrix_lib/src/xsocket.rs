@@ -1,6 +1,7 @@
 // src/xsocket.rs
 
 use crate::probe_kernel_fds;
+use crate::toml_parser::TxService;
 use log::{debug, info};
 use spin::Mutex;
 use std::ffi::CString;
@@ -28,7 +29,10 @@ pub struct XdpSocketConfig {
     pub umem_config: Arc<RuntimeUmemConfig>,
     pub xdp_mode: String,  // "native", "skb", or "auto"
     pub poll_mode: String, // "userspace_ring_spin" or "napi_busy_poll"
-    /// Per-socket timeout for userspace poll, in nanoseconds; must be less than one second.
+    pub tx_service: TxService,
+    /// Optional fixed cap on submitted-but-uncompleted TX frames in NAPI mode.
+    pub tx_inflight_limit: Option<u32>,
+    /// RX and poll-based TX timeout, in nanoseconds; must be less than one second.
     pub napi_poll_timeout_ns: u64,
     /// Per-socket kernel/NAPI busy-poll duration, in nanoseconds.
     pub busy_poll_ns: u64,
@@ -216,10 +220,9 @@ impl XSocket {
 
     /// Configure kernel/NAPI busy polling for this AF_XDP socket.
     ///
-    /// `timeout_us` is the maximum time, in microseconds, that a blocking
-    /// `poll()` may spend polling the device before sleeping. This setting is
-    /// effective only when the receive path uses `poll()` with a positive
-    /// timeout; it does not change the existing user-space ring-spinning path.
+    /// `timeout_ns` enables SO_BUSY_POLL after conversion to microseconds.
+    /// TX selects sendto or poll. Poll-based RX/TX needs the kernel's global
+    /// busy-poll setting to request NAPI; NapiSysctlGuard enables it for the run.
     ///
     /// The socket must be configured after creation and before it is split
     /// into its RX and TX handles. The NIC driver and kernel must support NAPI
@@ -308,9 +311,24 @@ impl XSocket {
             return Err(std::io::Error::last_os_error());
         }
 
+        let mut napi_id: libc::c_uint = 0;
+        let mut napi_id_len = std::mem::size_of_val(&napi_id) as libc::socklen_t;
+        // SAFETY: fd is live, and the pointers name writable values of the
+        // sizes supplied to getsockopt. This is setup-only diagnostics.
+        let napi_id_result = unsafe {
+            libc::getsockopt(
+                self.fd,
+                libc::SOL_SOCKET,
+                libc::SO_INCOMING_NAPI_ID,
+                (&mut napi_id as *mut libc::c_uint).cast(),
+                &mut napi_id_len,
+            )
+        };
+        let napi_id = (napi_id_result == 0).then_some(napi_id);
         info!(
-            "Configured NAPI busy polling for {} queue {}: busy_poll_ns={}, socket_busy_poll_us={}, busy_poll_budget={}",
-            self.config.interface, self.config.queue_id, timeout_ns, timeout_us, budget,
+            "Configured NAPI busy polling for {} queue {}: busy_poll_ns={}, socket_busy_poll_us={}, busy_poll_budget={}, napi_id={:?}, tx_service={}, tx_inflight_limit={:?}, napi_poll_timeout_ns={}",
+            self.config.interface, self.config.queue_id, timeout_ns, timeout_us, budget, napi_id,
+            self.config.tx_service, self.config.tx_inflight_limit, self.config.napi_poll_timeout_ns,
         );
 
         Ok(())
@@ -495,7 +513,8 @@ impl XSocket {
             total_consumed: 0,
             last_logged_block: 0,
             total_sent_packets: 0,
-            fd,
+            #[cfg(feature = "profiling")]
+            profile: Default::default(),
         };
 
         (rx, tx)

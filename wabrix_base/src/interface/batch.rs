@@ -62,7 +62,7 @@ unsafe fn bulk_drop_slice(ptr: *mut MaybeUninit<Pdu>, count: usize) {
         let mut all_local = true;
         for i in 0..count {
             let pdu_ptr = ptr.add(i) as *const Pdu;
-            if (*pdu_ptr).worker_id() as usize != registry.worker_id {
+            if (*pdu_ptr).worker_id() != registry.worker_id {
                 all_local = false;
                 break;
             }
@@ -91,7 +91,7 @@ unsafe fn bulk_drop_slice(ptr: *mut MaybeUninit<Pdu>, count: usize) {
             for i in 0..count {
                 let pdu_ptr = ptr.add(i) as *mut Pdu;
                 let pdu = &*pdu_ptr;
-                if registry.worker_id == pdu.worker_id() as usize {
+                if registry.worker_id == pdu.worker_id() {
                     if pdu.try_umem_addr().is_some() {
                         registry.release_local(pdu.to_frame_token());
                     } else {

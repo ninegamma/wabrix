@@ -133,9 +133,19 @@ Default: one mapping for `lo`, queue `0`, using UMEM `0`.
 | `zerocopy` | boolean | **yes** | Enable AF_XDP zero-copy mode. Requires driver support; use `false` for veth. |
 | `xdp_mode` | string | no | XDP attachment mode: `"native"`, `"skb"`, or `"auto"`. Default `"auto"`. |
 | `poll_mode` | string | no | RX polling mode: `"userspace_ring_spin"` or `"napi_busy_poll"`. Default `"userspace_ring_spin"`. |
-| `napi_poll_timeout_ns` | integer | no | Userspace `poll()` timeout for NAPI RX/TX polling, in nanoseconds. Default `20_000`. |
+| `tx_service` | string | no | NAPI TX service method: `"sendto"` (default) or `"poll"`. Selecting `"poll"` requires `poll_mode = "napi_busy_poll"`. Changing it requires a dataplane restart. |
+| `tx_inflight_limit` | integer | no | Fixed cap on submitted-but-uncompleted TX frames in NAPI mode. Must be between `1` and half of `txq_size` (minimum effective half-ring limit is `1`). Omit it for a batch-derived limit. Changing it requires a dataplane restart. |
+| `napi_poll_timeout_ns` | integer | no | Userspace `poll()` timeout for RX and for TX with `tx_service = "poll"`, in nanoseconds. `0` is nonblocking. Default `20_000`. |
 | `busy_poll_ns` | integer | no | Per-socket NAPI busy-poll timeout in nanoseconds. Default `20_000`. |
 | `busy_poll_budget` | integer | no | Maximum packets processed per NAPI busy-poll cycle. Default `64`. |
+
+When any XSK uses `poll_mode = "napi_busy_poll"`, Wabrix temporarily enables
+`net.core.busy_poll` if its current value is zero. It uses the largest
+`busy_poll_ns` among those XSK mappings, rounded up to microseconds (for example,
+`2000` ns becomes `2` us). An existing nonzero global value is left unchanged.
+The global value changed by Wabrix is restored along with the interface NAPI
+settings when the dataplane stops or startup fails. Ring-spin-only configurations
+do not access this sysctl.
 
 **Example:**
 ```toml
@@ -362,6 +372,52 @@ Receives packets from an AF_XDP socket.
 #### `BatchTxNode` — Hardware TX sink
 
 Transmits packets through an AF_XDP socket.
+
+Short or failed submissions retain the unsent suffix in packet order. The
+pipeline retries at the TX node on subsequent worker iterations, holding new
+ingress and packet-producing timers until the pending branch drains. Control
+events and other pipelines continue running. A persistent TX failure therefore
+stalls that pipeline; shutdown releases its retained frames.
+
+With `poll_mode = "napi_busy_poll"`, TX admits at most one burst of uncompleted
+frames, including frames already consumed by the driver. By default, the window
+is derived from the batch size (clamped to 64–768 frames) and capped at half the
+TX ring (one frame for a one-entry ring). Set `tx_inflight_limit` to hold the
+window at a fixed frame count while changing generator batch size; for example,
+`tx_inflight_limit = 192` keeps a 192-frame window with a 256-frame batch.
+The configured limit must fit within half of `txq_size`. The allocated ring size
+is capacity, not a target queue depth. Exhausting the window retains the unsent
+suffix and backpressures upstream instead of accumulating a ring-sized backlog.
+
+TX services NAPI immediately after submitting a burst and before admitting more
+when the previous frames have not completed. Each service phase makes at most
+eight calls and stops if neither the ring nor completions progress, so a stalled
+NIC cannot monopolize the worker. `tx_service = "sendto"` uses xsk-core's
+`TxQueue::wakeup()` even when `NEED_WAKEUP` is clear. On Linux 7.0, that
+nonblocking `sendto()` path explicitly runs socket NAPI busy polling before
+checking the wakeup flag.
+
+Alternatively, `tx_service = "poll"` uses `POLLOUT` with the configured
+`napi_poll_timeout_ns`. A positive timeout allows the kernel to run its busy-poll
+loop; `0` performs a nonblocking check. Poll-based NAPI servicing relies on the
+global `net.core.busy_poll` setting, which Wabrix enables for the dataplane run.
+The selected method is also used during idle TX maintenance. Both methods
+recheck ring space even when `poll()` reports no socket readiness.
+
+Outside NAPI mode, the normal `NEED_WAKEUP` check still applies after posting
+descriptors. The profiling log's `napi_service[mode=...,post_submit=...]`
+identifies the method and eager service calls. `progress` includes reclaimed
+completions; `freed_slots` measures TX ring capacity gained rather than socket
+readiness. `tx_window[limit_max=...,inflight_max=...,limited_calls=...]` reports
+the admission window, peak uncompleted frames, and attempts limited by it.
+`unsubmitted` counts packets left over per attempt, including repeated retries.
+`input` also counts retry offers; `cycles/submitted_packet` uses actual
+submissions as its denominator for performance comparisons.
+TX also reclaims completions at the pipeline's `poll_frequency` and services
+descriptors still in its TX ring after input stops. This prevents a full
+completion ring from stranding the final packets. `idle[calls=...,services=...]`
+reports this maintenance work separately. Startup logs include the socket's
+NAPI ID; a nonzero ID is necessary for direct socket NAPI servicing.
 
 | `args` key | Required | Description |
 |------------|----------|-------------|

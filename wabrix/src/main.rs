@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, RwLock};
 
 use wabrix_base::system::PlatformData;
 use wabrix_base::telemetry::{
-    spawn_pipeline_telemetry, spawn_telemetry_ice_for_ifaces, TMLiveStats,
+    spawn_pipeline_telemetry, spawn_telemetry_nic_for_ifaces, TMLiveStats,
 };
 use wabrix_base::ControlEvent;
 use wabrix_lib::config::hot_config::SharedSystemState;
@@ -501,7 +501,7 @@ async fn main() -> anyhow::Result<()> {
                     namespace_cleanup.track(namespace.clone());
                 }
 
-                // NAPI sysctls are process-scoped while this dataplane run is live.
+                // Temporary global and interface NAPI settings stay active for this run.
                 // The guard snapshots the original values and restores them on teardown
                 // or any subsequent startup error.
                 let _napi_sysctl_guard = wabrix_lib::config::napi_sysctl::NapiSysctlGuard::apply(
@@ -577,7 +577,7 @@ async fn main() -> anyhow::Result<()> {
                     handles.len()
                 );
 
-                spawn_telemetry_ice_for_ifaces(
+                spawn_telemetry_nic_for_ifaces(
                     telemetry_tx.clone(),
                     &interfaces,
                     pipeline_registry.clone(),

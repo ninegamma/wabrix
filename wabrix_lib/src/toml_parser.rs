@@ -515,6 +515,8 @@ fn default_xsk_mappings() -> Vec<XskMapping> {
         zerocopy: true,
         xdp_mode: default_xdp_mode(),
         poll_mode: default_poll_mode(),
+        tx_service: TxService::default(),
+        tx_inflight_limit: None,
         napi_poll_timeout_ns: default_napi_poll_timeout_ns(),
         busy_poll_ns: default_busy_poll_ns(),
         busy_poll_budget: default_busy_poll_budget(),
@@ -585,6 +587,24 @@ fn default_partitions() -> u32 {
     1
 }
 
+/// Kernel entry point used to service TX in NAPI busy-poll mode.
+#[derive(Debug, Default, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TxService {
+    #[default]
+    Sendto,
+    Poll,
+}
+
+impl std::fmt::Display for TxService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Sendto => "sendto",
+            Self::Poll => "poll",
+        })
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
 #[serde(deny_unknown_fields)]
 pub struct XskMapping {
@@ -600,7 +620,13 @@ pub struct XskMapping {
     /// RX polling mode: "userspace_ring_spin" (default) or "napi_busy_poll".
     #[serde(default = "default_poll_mode")]
     pub poll_mode: String,
-    /// Per-socket userspace poll timeout, in nanoseconds.
+    /// NAPI TX service method: "sendto" (default) or "poll".
+    #[serde(default)]
+    pub tx_service: TxService,
+    /// Optional fixed cap on submitted-but-uncompleted TX frames in NAPI mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_inflight_limit: Option<u32>,
+    /// Userspace RX/TX poll timeout, in nanoseconds (TX only for tx_service=poll).
     #[serde(default = "default_napi_poll_timeout_ns")]
     pub napi_poll_timeout_ns: u64,
     /// Per-socket NAPI busy-poll timeout, in nanoseconds.
@@ -929,14 +955,11 @@ impl NodeConfig {
 
     /// Builds the configuration map passed to an engine during startup.
     ///
-    /// Values in `hot_node_data` override `node_data`, while derived startup
+    /// Values in hot node data override `node_data`, while derived startup
     /// values such as `batch_size` and `batch_size_variance` take final precedence.
     pub fn startup_node_data(&self) -> HashMap<String, String> {
         let mut data = self.node_data.clone().unwrap_or_default();
-
-        if let Some(hot_data) = &self.hot_node_data {
-            data.extend(hot_data.clone());
-        }
+        data.extend(self.wasm_hot_node_data());
 
         if let Some(batch_size) = self.args.get("batch_size") {
             data.insert("batch_size".to_string(), batch_size.clone());
@@ -950,6 +973,18 @@ impl NodeConfig {
 
         self.add_metadata_bindings(&mut data);
 
+        data
+    }
+
+    /// Returns plugin hot data, including the inspector's `sequence_check`
+    /// setting when it is declared in `hot_args`.
+    pub fn wasm_hot_node_data(&self) -> HashMap<String, String> {
+        let mut data = self.hot_node_data.clone().unwrap_or_default();
+        if self.node_type == "WasmEngine" {
+            if let Some(sequence_check) = self.hot_args.get("sequence_check") {
+                data.insert("sequence_check".to_string(), sequence_check.clone());
+            }
+        }
         data
     }
 
@@ -1276,6 +1311,8 @@ impl WabricksConfig {
                 zerocopy: true,
                 xdp_mode: default_xdp_mode(),
                 poll_mode: default_poll_mode(),
+                tx_service: TxService::default(),
+                tx_inflight_limit: None,
                 napi_poll_timeout_ns: default_napi_poll_timeout_ns(),
                 busy_poll_ns: default_busy_poll_ns(),
                 busy_poll_budget: default_busy_poll_budget(),
@@ -1567,6 +1604,18 @@ impl WabricksConfig {
 
         // 4. Validate XSK mappings
         for (idx, xsk_cfg) in section.xsk.iter().enumerate() {
+            if xsk_cfg.tx_service == TxService::Poll && xsk_cfg.poll_mode != "napi_busy_poll" {
+                return Err(anyhow!(
+                    "XSK mapping {}: tx_service='poll' requires poll_mode='napi_busy_poll'",
+                    idx
+                ));
+            }
+            if xsk_cfg.tx_inflight_limit.is_some() && xsk_cfg.poll_mode != "napi_busy_poll" {
+                return Err(anyhow!(
+                    "XSK mapping {}: tx_inflight_limit requires poll_mode='napi_busy_poll'",
+                    idx
+                ));
+            }
             if xsk_cfg.napi_poll_timeout_ns >= NAPI_POLL_TIMEOUT_NS_LIMIT {
                 return Err(anyhow!(
                     "XSK mapping {}: napi_poll_timeout_ns must be less than 1 second, got {} ns",
@@ -1621,6 +1670,17 @@ impl WabricksConfig {
                     idx,
                     xsk_cfg.txq_size
                 ));
+            }
+            if let Some(limit) = xsk_cfg.tx_inflight_limit {
+                let max_limit = (xsk_cfg.txq_size / 2).max(1);
+                if limit == 0 || limit > max_limit {
+                    return Err(anyhow!(
+                        "XSK mapping {}: tx_inflight_limit must be between 1 and half txq_size ({}), got {}",
+                        idx,
+                        max_limit,
+                        limit
+                    ));
+                }
             }
         }
 
@@ -2436,6 +2496,8 @@ impl WabricksConfig {
                     umem_config: umem_config.clone(),
                     xdp_mode: xsk_map.xdp_mode.clone(),
                     poll_mode: xsk_map.poll_mode.clone(),
+                    tx_service: xsk_map.tx_service,
+                    tx_inflight_limit: xsk_map.tx_inflight_limit,
                     napi_poll_timeout_ns: xsk_map.napi_poll_timeout_ns,
                     busy_poll_ns: xsk_map.busy_poll_ns,
                     busy_poll_budget: xsk_map.busy_poll_budget,
@@ -2611,6 +2673,31 @@ impl WabricksConfig {
 #[cfg(test)]
 mod tests {
     use super::{NodeConfig, PipelineLifecycle, WabricksConfig, WorkerConfig};
+
+    #[test]
+    fn tx_service_defaults_to_sendto_and_both_choices_round_trip() {
+        let mapping = "iface = 'lo'\nqueues = [0]\numem = 0\nrxq_size = 1024\ntxq_size = 1024\nzerocopy = true\n";
+        let parsed: super::XskMapping = toml::from_str(mapping).unwrap();
+        assert_eq!(parsed.tx_service, super::TxService::Sendto);
+        for (setting, expected) in [
+            ("sendto", super::TxService::Sendto),
+            ("poll", super::TxService::Poll),
+        ] {
+            let parsed: super::XskMapping =
+                toml::from_str(&format!("{mapping}tx_service = '{setting}'\n")).unwrap();
+            assert_eq!(parsed.tx_service, expected);
+            let round_trip: super::XskMapping =
+                toml::from_str(&toml::to_string(&parsed).unwrap()).unwrap();
+            assert_eq!(round_trip, parsed);
+        }
+    }
+
+    #[test]
+    fn tx_service_rejects_unknown_methods() {
+        let mapping = "iface = 'lo'\nqueues = [0]\numem = 0\nrxq_size = 1024\ntxq_size = 1024\nzerocopy = true\ntx_service = 'unknown'\n";
+        let error = toml::from_str::<super::XskMapping>(mapping).unwrap_err();
+        assert!(error.to_string().contains("unknown variant"));
+    }
 
     fn parse_config_fixture(toml_str: &str) -> anyhow::Result<WabricksConfig> {
         let mut value: toml::Value = toml::from_str(toml_str)?;

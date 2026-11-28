@@ -42,8 +42,8 @@ pub fn reconcile_config(
     current: &WabricksConfig,
     target: &WabricksConfig,
 ) -> ReconciliationResult {
-    // Worker turbo policies are applied at startup.
-    if current.wabrix.workers != target.wabrix.workers {
+    // Worker policies and socket service settings are applied at startup.
+    if current.wabrix.workers != target.wabrix.workers || current.wabrix.xsk != target.wabrix.xsk {
         return ReconciliationResult::FullRestart;
     }
 
@@ -53,7 +53,6 @@ pub fn reconcile_config(
 
     let mut rcu_updates = Vec::new();
     let mut generated_events = Vec::new();
-    let empty_map = HashMap::new();
 
     // Transform current and target pipelines into HashMaps
     let current_pipelines: HashMap<&String, &PipelineConfig> =
@@ -154,22 +153,21 @@ pub fn reconcile_config(
             }
 
             // Detect changes in Wasm plugin runtime parameters and generate imperative events
-            if current_node.hot_node_data != target_node.hot_node_data {
+            let current_hot_data = current_node.wasm_hot_node_data();
+            let target_hot_data = target_node.wasm_hot_node_data();
+            if current_hot_data != target_hot_data {
                 if !supports_hot_node_data(&target_node.node_type) {
                     return ReconciliationResult::FullRestart;
                 }
-                let current_map = current_node.hot_node_data.as_ref().unwrap_or(&empty_map);
-                let target_map = target_node.hot_node_data.as_ref().unwrap_or(&empty_map);
-
                 // Identify keys that were removed and mark them with an empty string tombstone
-                for key in current_map.keys() {
-                    if !target_map.contains_key(key) {
+                for key in current_hot_data.keys() {
+                    if !target_hot_data.contains_key(key) {
                         diff_updates.insert(key.clone(), String::new());
                     }
                 }
 
                 // Insert all active target keys
-                for (key, value) in target_map.iter() {
+                for (key, value) in target_hot_data.iter() {
                     diff_updates.insert(key.clone(), value.clone());
                 }
             }
@@ -265,6 +263,20 @@ pub fn reconcile_config(
 #[cfg(test)]
 mod tests {
     use super::{reconcile_config, ReconciliationResult};
+
+    #[test]
+    fn tx_service_changes_require_a_dataplane_restart() {
+        let mut current = crate::toml_parser::WabricksConfig::default();
+        current.wabrix.xsk[0].poll_mode = "napi_busy_poll".into();
+        let mut target = current.clone();
+        target.wabrix.xsk[0].tx_service = crate::toml_parser::TxService::Poll;
+        let result = reconcile_config(
+            std::sync::Arc::new(crate::config::hot_config::SharedSystemState::default()),
+            &current,
+            &target,
+        );
+        assert!(matches!(result, ReconciliationResult::FullRestart));
+    }
     use crate::config::hot_config::{
         HotNodeData, HotPipelineConfig, NodeDynamicState, SharedSystemState,
     };

@@ -21,7 +21,7 @@ use wabrix_base::frame_registry::{set_tsc_frequency, set_worker_frame_registry};
 use wabrix_base::node_instance_id::NodeInstanceId;
 use wabrix_base::system::PlatformData;
 use wabrix_base::telemetry::{TelemetryMetrics, TelemetryRegistry};
-use wabrix_base::{ControlEvent, ControlEventResult, Directive, Node, NodeId};
+use wabrix_base::{ControlEvent, ControlEventResult, Directive, Node, NodeId, NodeIndex};
 #[cfg(feature = "wasm")]
 use wabrix_wasm::wasm_manager::WasmManager;
 #[cfg(feature = "wasm")]
@@ -746,11 +746,7 @@ impl PipelineFactory {
                             batch_size_variance.clone(),
                         );
                     }
-                    let hot_node_data = node_instance
-                        .node_config
-                        .hot_node_data
-                        .clone()
-                        .unwrap_or_default();
+                    let hot_node_data = node_instance.node_config.wasm_hot_node_data();
 
                     use wabrix_wasm::WasmEngine;
                     let wasm_engine = WasmEngine::new(
@@ -891,6 +887,14 @@ pub struct PipelineRunner {
     /// Reusable batch container to avoid allocations
     /// Cleared and reused on each execution
     working_batch: crate::Batch,
+    /// Suspended TX branch; its unsent packets stay in working_batch.
+    retry_node: Option<NodeIndex>,
+    /// Continue with the next source once the suspended branch drains.
+    next_source_pos: usize,
+    /// Split continuations keep ownership of unvisited sibling branches.
+    /// A DAG cannot nest deeper than its node count, so reserve that capacity
+    /// at setup to avoid allocating a continuation stack on the hot path.
+    branch_stack: Vec<std::vec::IntoIter<(NodeIndex, crate::Batch)>>,
     /// Statistics
     packets_processed: u64,
     runs_with_work: u64,
@@ -963,6 +967,7 @@ impl PipelineRunner {
             .map(|(index, _)| index)
             .collect();
 
+        let branch_stack = Vec::with_capacity(nodes.len());
         Ok(PipelineRunner {
             name,
             worker_id,
@@ -971,6 +976,9 @@ impl PipelineRunner {
             node_identities,
             control_rx,
             working_batch: crate::Batch::new(),
+            retry_node: None,
+            next_source_pos: 0,
+            branch_stack,
             packets_processed: 0,
             runs_with_work: 0,
             runs_idle: 0,
@@ -1000,62 +1008,40 @@ impl PipelineRunner {
                     let next_idx = usize::from(next_id);
                     if next_idx >= self.nodes.len() {
                         log::error!("Pipeline '{}': Invalid NodeId {}", self.name, next_idx);
-                        break; // Abort this branch
+                        directive = Directive::Stop;
+                        continue;
                     }
                     log::trace!("Pipeline '{}': Executing Next Node {}", self.name, next_idx);
                     directive = self.nodes[next_idx].process(&mut self.working_batch);
                 }
                 Directive::Split(branches) => {
-                    for (next_id, mut sub_batch) in branches {
-                        let next_idx = usize::from(next_id);
-                        if next_idx >= self.nodes.len() {
-                            continue;
-                        }
-
-                        log::trace!(
-                            "Pipeline '{}': Executing Split Branch to Node {}",
-                            self.name,
-                            next_idx
-                        );
-                        let mut current_directive = self.nodes[next_idx].process(&mut sub_batch);
-
-                        loop {
-                            match current_directive {
-                                Directive::Next(branch_next_id) => {
-                                    let branch_idx = usize::from(branch_next_id);
-                                    if branch_idx >= self.nodes.len() {
-                                        break;
-                                    }
-                                    log::trace!(
-                                        "Pipeline '{}': Executing Next Node in split branch {}",
-                                        self.name,
-                                        branch_idx
-                                    );
-                                    current_directive =
-                                        self.nodes[branch_idx].process(&mut sub_batch);
-                                }
-                                Directive::Split(nested_branches) => {
-                                    for (nested_id, mut nested_batch) in nested_branches {
-                                        let nested_idx = usize::from(nested_id);
-                                        if nested_idx < self.nodes.len() {
-                                            log::trace!(
-                                                "Pipeline '{}': Executing nested Split Branch to Node {}",
-                                                self.name,
-                                                nested_idx
-                                            );
-                                            let _ =
-                                                self.nodes[nested_idx].process(&mut nested_batch);
-                                        }
-                                    }
-                                    break;
-                                }
-                                Directive::Stop => break,
-                            }
-                        }
-                    }
-                    break;
+                    // Retain the existing split allocation rather than copy
+                    // packets into a separate retry queue. The preallocated
+                    // stack also handles nested branches uniformly.
+                    self.branch_stack.push(branches.into_iter());
+                    directive = Directive::Stop;
                 }
-                Directive::Stop => break,
+                Directive::Retry(next_id) => {
+                    self.retry_node = Some(next_id);
+                    return;
+                }
+                Directive::Stop => {
+                    let next_branch = loop {
+                        let Some(branches) = self.branch_stack.last_mut() else {
+                            break None;
+                        };
+                        if let Some(branch) = branches.next() {
+                            break Some(branch);
+                        }
+                        self.branch_stack.pop();
+                    };
+                    if let Some((next_id, batch)) = next_branch {
+                        self.working_batch = batch;
+                        directive = Directive::Next(next_id);
+                    } else {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -1067,7 +1053,7 @@ impl PipelineRunner {
     /// 3. Follow directive to next node(s)
     /// 4. Continue until Stop directive or error
     ///
-    /// Returns (packets_processed, status_code, timer_work_done)
+    /// Returns (packets_processed, status_code, timer_or_retry_work_done).
     pub fn run_iteration(&mut self) -> (u32, i32, bool) {
         // Isolate unsafe hardware intrinsic into a zero-cost local closure
         let rdtsc = || unsafe { std::arch::x86_64::_rdtsc() };
@@ -1108,11 +1094,21 @@ impl PipelineRunner {
 
         let mut total_packets = 0;
         let mut timer_work_done = false;
+        // Resume at TX, not at the source/parser/WASM nodes. Each blocked TX
+        // gets just one attempt per iteration so other pipelines stay runnable.
+        let retry_work_done = if let Some(next_id) = self.retry_node.take() {
+            self.execute_directive_chain(Directive::Next(next_id));
+            true
+        } else {
+            false
+        };
 
         // =========================================================
         //    INGRESS: Process all entry points in the DAG
         // =========================================================
-        for source_pos in 0..self.source_indices.len() {
+        while self.retry_node.is_none() && self.next_source_pos < self.source_indices.len() {
+            let source_pos = self.next_source_pos;
+            self.next_source_pos += 1;
             let source_idx = self.source_indices[source_pos];
             self.working_batch.clear();
             log::trace!(
@@ -1125,6 +1121,9 @@ impl PipelineRunner {
             total_packets += self.working_batch.len() as u32;
 
             self.execute_directive_chain(directive);
+        }
+        if self.retry_node.is_none() {
+            self.next_source_pos = 0;
         }
 
         let poll_frequency = hot.poll_frequency.max(1);
@@ -1147,6 +1146,11 @@ impl PipelineRunner {
             }
 
             for timer_pos in 0..self.timer_indices.len() {
+                // Timers can generate packets too. Do not overwrite the held
+                // batch or admit more traffic while a TX branch is blocked.
+                if self.retry_node.is_some() {
+                    break;
+                }
                 let idx = self.timer_indices[timer_pos];
                 self.working_batch.clear();
 
@@ -1223,15 +1227,17 @@ impl PipelineRunner {
         // =========================================================
         let iteration_cycles = rdtsc().saturating_sub(iteration_start);
 
-        if total_packets > 0 || timer_work_done {
+        if total_packets > 0 || timer_work_done || retry_work_done {
             self.packets_processed += total_packets as u64;
             self.runs_with_work += 1;
             self.load_cycles = self.load_cycles.saturating_add(iteration_cycles);
 
-            if timer_work_done && total_packets == 0 {
+            if timer_work_done && total_packets == 0 && !retry_work_done {
                 self.timer_only_runs += 1;
             }
-            (total_packets, 0, timer_work_done)
+            // Report retry activity so the worker does not apply idle backoff
+            // while a socket needs frequent servicing to release backpressure.
+            (total_packets, 0, timer_work_done || retry_work_done)
         } else {
             self.runs_idle += 1;
             self.idle_cycles = self.idle_cycles.saturating_add(iteration_cycles);
@@ -1367,6 +1373,11 @@ impl PipelineRunner {
     /// Check if all PacketGenerators in this pipeline are finished
     /// Returns true only if we found at least one generator and all are finished
     pub fn has_all_finished_generators(&self) -> bool {
+        // The generator can finish producing before its last TX burst drains.
+        // Keep the worker alive until that burst and all split siblings finish.
+        if self.retry_node.is_some() {
+            return false;
+        }
         use std::any::Any;
         let mut found_generator = false;
         for node in &self.nodes {
@@ -1685,7 +1696,10 @@ pub fn spawn_worker_pipelines(
                     }
                 }
 
-                if any_generator && all_generators_finished {
+                if any_generator
+                    && all_generators_finished
+                    && runners.iter().all(|runner| runner.retry_node.is_none())
+                {
                     debug!(
                         "Worker {}: All PacketGenerators finished, worker shutting down",
                         worker_id

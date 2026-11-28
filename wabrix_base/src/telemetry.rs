@@ -485,17 +485,16 @@ pub fn spawn_pipeline_telemetry(
     Ok(())
 }
 
-pub fn spawn_telemetry_ice_for_ifaces(
+pub fn spawn_telemetry_nic_for_ifaces(
     telemetry_tx: Sender<TMLiveStats>,
     ifaces: &[String],
     registry: Arc<TelemetryRegistry>,
     shutdown_signal: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     for iface in ifaces {
-        let is_ice = ethtool_driver(iface).as_deref() == Some("ice");
-
-        if is_ice {
-            spawn_telemetry_ice(
+        let driver = ethtool_driver(iface);
+        if matches!(driver.as_deref(), Some("ice" | "mlx5_core")) {
+            spawn_telemetry_nic(
                 telemetry_tx.clone(),
                 iface.clone(),
                 registry.clone(),
@@ -503,22 +502,43 @@ pub fn spawn_telemetry_ice_for_ifaces(
             )?;
         } else {
             log::debug!(
-                "Skipping ICE telemetry for interface {} (driver is not ice)",
-                iface
+                "Skipping NIC telemetry for interface {} (unsupported driver {:?})",
+                iface,
+                driver
             );
         }
     }
     Ok(())
 }
 
+/// Backward-compatible entry point; now starts telemetry for supported NIC drivers.
+pub fn spawn_telemetry_ice_for_ifaces(
+    telemetry_tx: Sender<TMLiveStats>,
+    ifaces: &[String],
+    registry: Arc<TelemetryRegistry>,
+    shutdown_signal: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    spawn_telemetry_nic_for_ifaces(telemetry_tx, ifaces, registry, shutdown_signal)
+}
+
+/// Backward-compatible single-interface entry point.
 pub fn spawn_telemetry_ice(
     telemetry_tx: Sender<TMLiveStats>,
     iface_name: String,
     registry: Arc<TelemetryRegistry>,
     shutdown_signal: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
+    spawn_telemetry_nic(telemetry_tx, iface_name, registry, shutdown_signal)
+}
+
+pub fn spawn_telemetry_nic(
+    telemetry_tx: Sender<TMLiveStats>,
+    iface_name: String,
+    registry: Arc<TelemetryRegistry>,
+    shutdown_signal: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
     tokio::spawn(async move {
-        log::trace!("Starting ICE telemetry for interface {}", iface_name);
+        log::trace!("Starting NIC telemetry for interface {}", iface_name);
 
         // Real-time data-plane activity baseline (summed pipeline pkt counters).
         // The LIVE/IDLE state is driven from userspace pipeline activity rather
@@ -553,16 +573,45 @@ pub fn spawn_telemetry_ice(
         while !shutdown_signal.load(Ordering::Relaxed) {
             // Read the NIC counters through SIOCETHTOOL. This keeps telemetry
             // completely in-process and avoids fork/exec on the data-plane host.
-            if let Some((_driver, stats)) = ethtool_stats(&iface_name) {
+            if let Some((driver, stats)) = ethtool_stats(&iface_name) {
                 let stat = |name: &str| stats.get(name).copied().unwrap_or(0);
-                let curr_rx_uc = stat("rx_unicast");
-                let curr_rx_mc = stat("rx_multicast");
-                let curr_rx_bc = stat("rx_broadcast");
-                let curr_sw_drops = stat("rx_dropped");
-                let curr_hw_drops = stat("rx_dropped.nic");
-                let curr_tx_uc = stat("tx_unicast");
-                let curr_tx_mc = stat("tx_multicast");
-                let curr_tx_bc = stat("tx_broadcast");
+                let (
+                    curr_rx_uc,
+                    curr_rx_mc,
+                    curr_rx_bc,
+                    curr_sw_drops,
+                    curr_hw_drops,
+                    curr_tx_uc,
+                    curr_tx_mc,
+                    curr_tx_bc,
+                ) = match driver.as_str() {
+                    "ice" => (
+                        stat("rx_unicast"),
+                        stat("rx_multicast"),
+                        stat("rx_broadcast"),
+                        stat("rx_dropped"),
+                        stat("rx_dropped.nic"),
+                        stat("tx_unicast"),
+                        stat("tx_multicast"),
+                        stat("tx_broadcast"),
+                    ),
+                    "mlx5_core" => (
+                        stat("rx_vport_unicast_packets"),
+                        stat("rx_vport_multicast_packets"),
+                        stat("rx_vport_broadcast_packets"),
+                        // mlx5 reports queue starvation and XSK software drops
+                        // under separate names; combine these non-overlapping
+                        // receive-loss counters for the existing Grafana label.
+                        stat("rx_out_of_buffer")
+                            .saturating_add(stat("rx_xsk_xdp_drop"))
+                            .saturating_add(stat("rx_xsk_oversize_pkts_sw_drop")),
+                        stat("rx_discards_phy"),
+                        stat("tx_vport_unicast_packets"),
+                        stat("tx_vport_multicast_packets"),
+                        stat("tx_vport_broadcast_packets"),
+                    ),
+                    _ => (0, 0, 0, 0, 0, 0, 0, 0),
+                };
 
                 // Sample real-time data-plane activity from the pipeline
                 // telemetry registry. `active_flag` (e.g. the generator's
@@ -704,7 +753,7 @@ pub fn spawn_telemetry_ice(
                         histograms: vec![],
                     };
                     log::trace!(
-                        "ICE telemetry {}: sw_drops={}, hw_drops={}, active={}",
+                        "NIC telemetry {} ({driver}): sw_drops={}, hw_drops={}, active={}",
                         iface_name,
                         run_sw_drops,
                         run_hw_drops,

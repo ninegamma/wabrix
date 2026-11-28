@@ -70,6 +70,8 @@ pub trait BatchTx {
     /// * `batch` - The batch containing packets to send.
     ///   Successfully sent packets are REMOVED from the batch.
     ///   Unsent packets (e.g. if TX ring is full) REMAIN in the batch.
+    ///   This ownership contract also applies on error: submission can succeed
+    ///   before a wakeup fails, and only the remaining packets may be retried.
     ///
     /// # Returns
     /// * `usize` - The number of packets successfully transmitted.
