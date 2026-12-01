@@ -9,7 +9,7 @@ pub mod node_instance_id;
 pub mod system;
 pub mod telemetry;
 
-use crate::frame_registry::{FrameToken, MAX_PARTITIONS, MAX_UMEM};
+use crate::frame_registry::{FrameReturnItem, FrameToken, MAX_PARTITIONS, MAX_UMEM};
 use crate::interface::batch::Batch;
 use core::fmt::Display;
 use crossbeam_queue::ArrayQueue;
@@ -127,13 +127,13 @@ impl UmemPartition {
     }
 }
 
-/// Per-worker lockless return queue of `FrameToken`s. The high bit of `umem_id`
-/// marks a retain command; a clear bit means release.
+/// Per-worker lockless lifecycle queue. Single-token entries use the high UMEM-ID
+/// bit to mark retains; batched entries contain TX-completion releases.
 #[derive(Clone)]
 #[repr(align(64))]
 pub struct SystemBus {
-    /// One queue per worker; the owning worker processes frame lifecycle commands.
-    pub bus_senders: Vec<Arc<ArrayQueue<FrameToken>>>,
+    /// Ordered lifecycle queue per worker; TX completions can be coalesced into batch items.
+    pub bus_senders: Vec<Arc<ArrayQueue<FrameReturnItem>>>,
     /// partition metadata for owner resolution indexed by partition_id.
     pub partition_directory: Vec<Option<UmemPartition>>,
     /// Per-logical-partition registry IDs used for constant-time owner resolution.

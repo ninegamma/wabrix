@@ -15,7 +15,9 @@ use crate::toml_parser::{PartitionRequest, WorkerBuilderConfig};
 use crate::xscrubber_skel::XscrubberSkel;
 use crate::xsocket::{XSocket, XSocketRx, XSocketTx, XdpSocketConfig};
 use crate::{BatchRx, BatchTx};
-use wabrix_base::frame_registry::{FrameRegistry, FrameToken, MAX_PARTITIONS, MAX_UMEM};
+use wabrix_base::frame_registry::{
+    FrameRegistry, FrameReturnItem, FrameToken, MAX_PARTITIONS, MAX_UMEM,
+};
 use wabrix_base::system::PlatformData;
 use wabrix_base::telemetry::TelemetryRegistry;
 use wabrix_base::{ControlEvent, RuntimeUmemConfig, SystemBus, UmemPartition};
@@ -62,9 +64,10 @@ impl SystemBuilder {
             control_senders: Vec::new(),
         });
         // 1. Initialize return queues for the System Bus.
-        // One FrameToken queue per worker; the high UMEM-ID bit marks retain commands.
+        // One ordered frame lifecycle queue per worker. Completion batches and
+        // single retain/release commands share this queue to preserve FIFO order.
         let mut bus_senders = Vec::new();
-        let mut bus_receivers: Vec<Option<Arc<ArrayQueue<FrameToken>>>> = Vec::new();
+        let mut bus_receivers: Vec<Option<Arc<ArrayQueue<FrameReturnItem>>>> = Vec::new();
 
         for _ in 0..self.workers.len() {
             let queue = Arc::new(ArrayQueue::new(RETURN_QUEUE_CAPACITY));

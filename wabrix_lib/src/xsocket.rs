@@ -8,6 +8,7 @@ use std::ffi::CString;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 use wabrix_api::MAX_BATCH_SIZE;
+use wabrix_base::frame_registry::FrameTokenBatch;
 use wabrix_base::system::try_get_tsc_frequency;
 use wabrix_base::{RuntimeUmemConfig, SystemBus};
 use xsk_core::config::SocketConfig;
@@ -501,6 +502,7 @@ impl XSocket {
             prof_started: false,
         };
 
+        let completion_return_batches = vec![FrameTokenBatch::new(); self.bus.bus_senders.len()];
         let tx = XSocketTx {
             worker_id: self.config.worker_id,
             umem: self.umem,
@@ -509,6 +511,7 @@ impl XSocket {
             tx_queue: self.tx_queue,
             _fill_queue_keepalive: self.fill_queue,
             bus: self.bus,
+            completion_return_batches,
             config: self.config,
             total_consumed: 0,
             last_logged_block: 0,

@@ -59,36 +59,38 @@ Wabrix's TOML configuration lets deployments tune the tradeoff between
 throughput and latency. This supports both low-latency applications and
 workloads that require extreme throughput per core while avoiding long latency tails.
 
-### 17 Mpps/core latency distribution of 500 million UDP packets
+### 11 Mpps latency distribution across 10 billion UDP packets
 
-This example ([`gen_engine_1w.toml`](wabrix/examples/gen_engine_1w.toml)) is tuned for high throughput with batch sizes configured to 512 packets. 
-Nevertheless, the 99% percentile limit is still at 100 microseconds and the 99.9% percentile at 150 microseconds.
+This Intel E830XXVDA2 run generated 10 billion UDP packets at 11 Mpps with a TX
+batch size of 256 packets. The generator and inspector each use one performance worker core: Both cores are locked at 3.4 GHz, with turbo mode disabled. This corresponds to 3.24 Mpps/GHz.
 
-The [generator](https://github.com/ninegamma/wabrix_plugins/blob/main/plugins/generator_engine/src/lib.rs) is
-configured for 17 Mpps of UDP traffic on worker core 2. Packets leave one port
-of the Intel E830VDA2 NIC, cross a DAC to its other port, packet headers get parsed by a native FastParserNode, and finally packets reach the
-single-core [inspector](https://github.com/ninegamma/wabrix_plugins/blob/main/plugins/inspector_engine/src/lib.rs) on worker core 3 for latency measurement. The run is using NAPI busy polling,
-i.e., no extra cores for softirq interrupts.
+Packets leave one port of the Intel E830VDA2 NIC, cross a DAC to its other port,
+and have their headers parsed by a native FastParserNode before reaching the
+single-core [inspector](https://github.com/ninegamma/wabrix_plugins/blob/main/plugins/inspector_engine/src/lib.rs)
+for latency measurement. The run uses NAPI busy polling, without extra cores
+for softirq processing.
 
 ```mermaid
 flowchart LR
-  gen["Generator node<br/>worker core 2"]
+  gen["Generator node<br/>worker core 2 · 3.4 GHz"]
   tx["TX interface<br/>enp2s0f0np0 · E830VDA2 port 0"]
   rx["RX interface<br/>enp2s0f1np1 · E830VDA2 port 1"]
   parser["FastParserNode"]
-  inspect["Inspector node<br/>worker core 3<br/>measures packet latency"]
+  inspect["Inspector node<br/>worker core 3 · 3.4 GHz<br/>measures packet latency"]
 
-  gen -->|"UDP · 17 Mpps"| tx
+  gen -->|"UDP · 11 Mpps · TX batch 256"| tx
   tx -->|"DAC"| rx
   rx --> parser --> inspect
 ```
 
-The histogram below shows the latency distribution at 17 Mpps across a 500 million packet
-sample. Each bucket spans 10 microseconds, and the logarithmic vertical axis
-makes the exponentially decreasing low-frequency tail visible alongside the concentration in the
-lower-latency buckets. **There is zero packet loss and no long tail.** (See also [Latency 16 Mpps.png](Latency%2016%20Mpps.png).)
+The histogram shows the measured latency distribution for all 10 billion
+packets. Each bucket spans 10 microseconds, and the vertical axis is
+logarithmic. The chart reflects a fixed 3.4 GHz CPU frequency with turbo mode
+disabled. Reading the cumulative counts at this bucket resolution places the
+99.9th percentile in the 50–60 µs bucket and the 99.99th percentile in the
+60–70 µs bucket.
 
-![Latency distribution across 500 million packets](Latency%2017%20Mpps.png)
+![Latency distribution for 10 billion packets at 11 Mpps](Latency_IntelE830_bsz256_1c.png)
 
 
 ## 🏗️ Architecture

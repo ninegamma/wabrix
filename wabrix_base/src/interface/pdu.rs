@@ -4,7 +4,7 @@ use log::trace;
 use std::ops::Add;
 use xsk_core::FrameDesc;
 
-use crate::frame_registry::FrameToken;
+use crate::frame_registry::{FrameReturnItem, FrameToken};
 use crate::SystemBus;
 use wabrix_api::PduCore;
 
@@ -94,7 +94,7 @@ impl Drop for Pdu {
             // 3. Route the frame back to its owner using the worker's SPSC sender.
             // We ignore SendError (e.g., if the channel is full or disconnected on shutdown).
             if bus.bus_senders[self.worker_id()]
-                .push(frame_token)
+                .push(FrameReturnItem::Single(frame_token))
                 .is_err()
             {
                 log::error!(
@@ -251,7 +251,10 @@ impl Pdu {
                     let frame_token = self.to_frame_token();
                     let owner = self.worker_id();
                     if let Some(queue) = bus.bus_senders.get(owner) {
-                        if queue.push(frame_token.with_retain_command()).is_err() {
+                        if queue
+                            .push(FrameReturnItem::Single(frame_token.with_retain_command()))
+                            .is_err()
+                        {
                             log::error!(
                                 "🔥 CRITICAL: return queue full, retain for frame {} dropped!",
                                 frame_token

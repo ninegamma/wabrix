@@ -19,6 +19,86 @@ pub struct FrameToken {
 
 const RETAIN_COMMAND_BIT: u32 = 1 << 31;
 
+/// Number of foreign TX completions grouped into one cross-worker queue item.
+pub const FRAME_TOKEN_BATCH_CAPACITY: usize = 8;
+
+/// A compact group of release tokens from one UMEM in a TX completion burst.
+/// Storing one UMEM ID plus frame indices keeps a batch smaller than eight tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameTokenBatch {
+    umem_id: u32,
+    frame_indices: [u32; FRAME_TOKEN_BATCH_CAPACITY],
+    len: u8,
+}
+
+impl FrameTokenBatch {
+    pub const CAPACITY: usize = FRAME_TOKEN_BATCH_CAPACITY;
+
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            umem_id: 0,
+            frame_indices: [0; FRAME_TOKEN_BATCH_CAPACITY],
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, token: FrameToken) -> bool {
+        let len = self.len as usize;
+        if len == FRAME_TOKEN_BATCH_CAPACITY
+            || token.is_retain_command()
+            || (len > 0 && token.umem_id() != self.umem_id)
+        {
+            return false;
+        }
+        if len == 0 {
+            self.umem_id = token.umem_id();
+        }
+        self.frame_indices[len] = token.frame_index();
+        self.len += 1;
+        true
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    pub fn is_full(&self) -> bool {
+        self.len() == Self::CAPACITY
+    }
+
+    #[inline(always)]
+    pub fn token_at(&self, index: usize) -> FrameToken {
+        debug_assert!(index < self.len());
+        FrameToken {
+            umem_id: self.umem_id,
+            frame_index: self.frame_indices[index],
+        }
+    }
+}
+
+impl Default for FrameTokenBatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A per-worker FIFO item: ordinary lifecycle commands remain single tokens,
+/// while TX completion bursts can return several tokens in one queue operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameReturnItem {
+    Single(FrameToken),
+    Batch(FrameTokenBatch),
+}
+
 impl FrameToken {
     #[inline(always)]
     pub fn new(umem_id: u32, frame_index: u32) -> Self {
@@ -149,8 +229,11 @@ pub struct FrameRegistry {
     pub registry_map: Vec<Option<PartitionData>>,
     /// UMEM groups with a registry entry, used to avoid scanning empty slots in hot-path totals.
     active_umem_ids: Vec<usize>,
-    /// Lockless return queue; the high bit of `umem_id` marks retain commands.
-    return_queue: Arc<ArrayQueue<FrameToken>>,
+    /// Ordered lockless lifecycle queue; single-token entries use the high UMEM-ID bit for retains.
+    return_queue: Arc<ArrayQueue<FrameReturnItem>>,
+    /// Remainder of a popped batch when the per-tick token budget is reached.
+    pending_return_batch: Option<FrameTokenBatch>,
+    pending_return_batch_offset: usize,
     /// System bus for frame lifecycle management
     pub bus: Arc<SystemBus>,
     /// Indexed by umem_id (0..MAX_UMEM).
@@ -165,7 +248,7 @@ impl FrameRegistry {
     pub fn new(
         worker_id: usize,
         partitions: Vec<(usize, UmemPartition)>,
-        return_queue: Arc<ArrayQueue<FrameToken>>,
+        return_queue: Arc<ArrayQueue<FrameReturnItem>>,
         bus: Arc<SystemBus>,
         umem_configs: Vec<Option<Arc<RuntimeUmemConfig>>>,
     ) -> Self {
@@ -218,6 +301,8 @@ impl FrameRegistry {
             registry_map,
             active_umem_ids,
             return_queue,
+            pending_return_batch: None,
+            pending_return_batch_offset: 0,
             bus,
             umem_configs,
             active_umems: vec![None; MAX_UMEM],
@@ -231,20 +316,38 @@ impl FrameRegistry {
 
         // Strictly bound the drain loop to prevent latency spikes
         const MAX_PROCESS_PER_TICK: usize = 512;
-
         while processed_count < MAX_PROCESS_PER_TICK {
-            if let Some(queued_token) = self.return_queue.pop() {
-                let is_retain = queued_token.is_retain_command();
-                let frame_token = queued_token.without_command();
-                if is_retain {
-                    self.retain_local(frame_token);
-                } else {
-                    self.release_local(frame_token);
-                }
+            if self.pending_return_batch.is_some() {
+                let offset = self.pending_return_batch_offset;
+                let batch = self.pending_return_batch.as_ref().unwrap();
+                let batch_len = batch.len();
+                let queued_token = batch.token_at(offset);
+                self.release_local(queued_token);
                 processed_count += 1;
-            } else {
-                // 🚨 CRITICAL: The queue is empty. Break the loop! 🚨
+                self.pending_return_batch_offset += 1;
+                if self.pending_return_batch_offset == batch_len {
+                    self.pending_return_batch = None;
+                    self.pending_return_batch_offset = 0;
+                }
+                continue;
+            }
+
+            let Some(item) = self.return_queue.pop() else {
                 break;
+            };
+            match item {
+                FrameReturnItem::Single(queued_token) => {
+                    self.process_return_token(queued_token);
+                    processed_count += 1;
+                }
+                FrameReturnItem::Batch(batch) => {
+                    if batch.is_empty() {
+                        processed_count += 1;
+                    } else {
+                        self.pending_return_batch = Some(batch);
+                        self.pending_return_batch_offset = 0;
+                    }
+                }
             }
         }
 
@@ -261,6 +364,16 @@ impl FrameRegistry {
                 processed_count,
                 total_free
             );
+        }
+    }
+
+    #[inline(always)]
+    fn process_return_token(&mut self, queued_token: FrameToken) {
+        let frame_token = queued_token.without_command();
+        if queued_token.is_retain_command() {
+            self.retain_local(frame_token);
+        } else {
+            self.release_local(frame_token);
         }
     }
 
@@ -710,7 +823,10 @@ mod tests {
             assert_eq!(registry.allocate_batch_into(0, &mut last), 1);
             assert!(registry.has_low_free_frames());
 
-            registry.return_queue.push(last[0]).unwrap();
+            registry
+                .return_queue
+                .push(FrameReturnItem::Single(last[0]))
+                .unwrap();
             registry.process_returns();
             assert!(!registry.has_low_free_frames());
             for token in held {
@@ -797,7 +913,7 @@ mod tests {
         assert_eq!(registry.total_free_frames(), 0);
 
         queue
-            .push(frame_token.with_retain_command())
+            .push(FrameReturnItem::Single(frame_token.with_retain_command()))
             .expect("retain command should fit in the test queue");
         registry.process_returns();
 

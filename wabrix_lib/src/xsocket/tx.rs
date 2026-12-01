@@ -7,7 +7,9 @@ use spin::Mutex;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::Arc;
 use wabrix_api::MAX_BATCH_SIZE;
-use wabrix_base::frame_registry::{get_worker_frame_registry, FrameToken};
+use wabrix_base::frame_registry::{
+    get_worker_frame_registry, FrameRegistry, FrameReturnItem, FrameToken, FrameTokenBatch,
+};
 use wabrix_base::interface::Pdu;
 use wabrix_base::SystemBus;
 use xsk_core::{CompQueue, FillQueue, FrameDesc, TxQueue, Umem};
@@ -50,6 +52,7 @@ enum TxServicePhase {
 }
 
 /// Keep nanosecond precision: xsk-core's poll wrapper accepts milliseconds.
+#[inline]
 fn poll_tx_fd(fd: BorrowedFd<'_>, timeout_ns: u64) -> std::io::Result<bool> {
     let mut fds = [PollFd::new(&fd, PollFlags::OUT)];
     let timeout = rustix::time::Timespec {
@@ -99,6 +102,140 @@ pub(super) struct TxQueueProfile {
 }
 
 #[cfg(feature = "profiling")]
+struct PollPassProgress {
+    free_after: usize,
+    freed_slots: usize,
+    made_progress: bool,
+}
+
+#[cfg(feature = "profiling")]
+impl TxQueueProfile {
+    #[inline(always)]
+    fn record_call(&mut self) {
+        self.calls += 1;
+    }
+
+    #[inline(always)]
+    fn record_free_slots(
+        &mut self,
+        free_slots: usize,
+        napi_busy_poll: bool,
+        inflight_limit: usize,
+    ) {
+        self.free_slots_histogram[free_slot_bucket(free_slots)] += 1;
+        if napi_busy_poll {
+            self.inflight_limit_max = self.inflight_limit_max.max(inflight_limit);
+        }
+    }
+
+    #[inline(always)]
+    fn record_admission_limited(&mut self) {
+        self.admission_limited_calls += 1;
+    }
+
+    #[inline(always)]
+    fn record_wakeup(&mut self, checked: bool, attempted: bool, failed: bool) {
+        self.wakeup_checks += checked as u64;
+        self.wakeup_calls += attempted as u64;
+        self.wakeup_errors += failed as u64;
+    }
+
+    #[inline(always)]
+    fn record_inflight_high_watermark(&mut self, outstanding: usize) {
+        self.inflight_high_watermark = self.inflight_high_watermark.max(outstanding);
+    }
+
+    #[inline(always)]
+    fn record_produce_short_batch(&mut self, was_short: bool) {
+        self.produce_short_batches += was_short as u64;
+    }
+
+    #[inline(always)]
+    fn record_submission(&mut self, start_cycles: u64, offered: usize, submitted: usize) {
+        self.tx_submit_cycles += read_tsc().saturating_sub(start_cycles);
+        self.input_packets += offered as u64;
+        self.submitted_packets += submitted as u64;
+        self.unsubmitted_packets += offered.saturating_sub(submitted) as u64;
+        self.partial_batches += (offered > submitted) as u64;
+        self.zero_submission_batches += (offered > 0 && submitted == 0) as u64;
+    }
+
+    #[inline(always)]
+    fn record_descriptor_shortfall(&mut self, count: usize) {
+        self.descriptor_shortfalls += count as u64;
+    }
+
+    #[inline(always)]
+    fn record_poll_pass(
+        &mut self,
+        phase: TxServicePhase,
+        free_before: usize,
+        sendto: bool,
+        progress: Option<PollPassProgress>,
+    ) {
+        let idle = matches!(phase, TxServicePhase::Idle);
+        if idle {
+            self.idle_poll_calls += 1;
+        } else {
+            self.busy_poll_calls += 1;
+            self.early_poll_calls += (free_before > 0) as u64;
+            self.post_submit_services += matches!(phase, TxServicePhase::AfterSubmit) as u64;
+        }
+        self.wakeup_calls += sendto as u64;
+
+        let Some(progress) = progress else {
+            self.busy_poll_errors += 1;
+            self.wakeup_errors += sendto as u64;
+            return;
+        };
+        if !idle {
+            self.post_poll_free_slots_histogram[free_slot_bucket(progress.free_after)] += 1;
+            self.busy_poll_freed_slots += progress.freed_slots as u64;
+            if progress.made_progress {
+                self.busy_poll_progress += 1;
+            } else {
+                self.busy_poll_no_progress += 1;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn record_idle_call(&mut self) {
+        self.idle_calls += 1;
+    }
+
+    #[inline(always)]
+    fn record_completion_drain_start(&mut self) {
+        self.cq_drain_calls += 1;
+    }
+
+    #[inline(always)]
+    fn record_completion_drain_result(&mut self, consumed: usize) {
+        if consumed == 0 {
+            self.cq_empty_calls += 1;
+        } else {
+            self.cq_completed_frames += consumed as u64;
+            self.cq_max_batch = self.cq_max_batch.max(consumed);
+        }
+    }
+
+    #[inline(always)]
+    fn record_completion_drain_cycles(&mut self, elapsed_cycles: u64) {
+        self.cq_drain_cycles += elapsed_cycles;
+    }
+
+    #[inline(always)]
+    fn record_unresolved_completion(&mut self) {
+        self.cq_unresolved_frames += 1;
+    }
+
+    #[inline(always)]
+    fn record_return_queue_full(&mut self) {
+        self.cq_return_queue_full += 1;
+    }
+}
+
+#[cfg(feature = "profiling")]
 #[inline(always)]
 fn read_tsc() -> u64 {
     // SAFETY: The dataplane targets x86_64 CPUs with the TSC instruction available.
@@ -127,6 +264,8 @@ pub struct XSocketTx {
     pub(super) tx_queue: Arc<Mutex<TxQueue>>,
     pub(super) _fill_queue_keepalive: Arc<Mutex<FillQueue>>,
     pub(super) bus: Arc<SystemBus>,
+    /// Per-owner staging buffers used to coalesce remote completion returns.
+    pub(super) completion_return_batches: Vec<FrameTokenBatch>,
     pub(super) config: Arc<XdpSocketConfig>,
     pub(super) total_consumed: usize,
     pub(super) last_logged_block: usize,  // helper for logging
@@ -137,13 +276,17 @@ pub struct XSocketTx {
 
 impl BatchTx for XSocketTx {
     fn transmit_batch(&mut self, batch: &mut Batch) -> anyhow::Result<usize> {
-        // Reclaim completions even on an empty batch so idle TX frees frames.
-        self.drain_completion_queue();
-
         let original_batch_len = batch.len();
+        // Avoid the CQ lock and consume call on idle empty batches. Outstanding
+        // submissions still require an initial drain; idle TX service below
+        // remains responsible for any queued descriptors.
+        if original_batch_len > 0 || self.total_sent_packets != self.total_consumed {
+            self.drain_completion_queue();
+        }
+
         #[cfg(feature = "profiling")]
         {
-            self.profile.calls += 1;
+            self.profile.record_call();
         }
         #[cfg(feature = "profiling")]
         let tx_start_cycles = read_tsc();
@@ -153,7 +296,7 @@ impl BatchTx for XSocketTx {
             // Periodic empty calls reclaim CQ space and service that final tail.
             let result = self.service_idle_tx();
             #[cfg(feature = "profiling")]
-            self.record_submission(tx_start_cycles, 0, 0, 0);
+            self.profile.record_submission(tx_start_cycles, 0, 0);
             result?;
             return Ok(0);
         }
@@ -170,13 +313,8 @@ impl BatchTx for XSocketTx {
             tx_guard.nb_free(original_batch_len as u32) as usize
         };
         #[cfg(feature = "profiling")]
-        {
-            self.profile.free_slots_histogram[free_slot_bucket(free_slots)] += 1;
-            if napi_busy_poll {
-                self.profile.inflight_limit_max =
-                    self.profile.inflight_limit_max.max(inflight_limit);
-            }
-        }
+        self.profile
+            .record_free_slots(free_slots, napi_busy_poll, inflight_limit);
 
         let mut available = if napi_busy_poll {
             tx_admission_slots(
@@ -196,13 +334,20 @@ impl BatchTx for XSocketTx {
         // case adds a syscall without creating any room.
         if napi_busy_poll && available < original_batch_len && has_outstanding_tx {
             drop(tx_guard);
-            if let Err(error) = self.service_queued_napi_tx(TxServicePhase::BeforeSubmit) {
-                #[cfg(feature = "profiling")]
-                self.record_submission(tx_start_cycles, original_batch_len, 0, 0);
-                return Err(error.into());
-            }
+            let serviced_free_slots =
+                match self.service_queued_napi_tx(TxServicePhase::BeforeSubmit, Some(free_slots)) {
+                    Ok(free_slots) => free_slots,
+                    Err(error) => {
+                        #[cfg(feature = "profiling")]
+                        self.profile
+                            .record_submission(tx_start_cycles, original_batch_len, 0);
+                        return Err(error.into());
+                    }
+                };
             tx_guard = self.tx_queue.lock();
-            free_slots = tx_guard.nb_free_exact() as usize;
+            // The service loop already read the TX consumer after its final
+            // pass. Only refresh if it returned without a post-service read.
+            free_slots = serviced_free_slots.unwrap_or_else(|| tx_guard.nb_free_exact() as usize);
             available = tx_admission_slots(
                 ring_size,
                 free_slots,
@@ -211,18 +356,15 @@ impl BatchTx for XSocketTx {
                 inflight_limit,
             );
         } else if !napi_busy_poll && free_slots == 0 {
+            let wakeup_result = tx_guard.wakeup();
             #[cfg(feature = "profiling")]
-            {
-                self.profile.wakeup_calls += 1;
-            }
-            if let Err(error) = tx_guard.wakeup() {
-                #[cfg(feature = "profiling")]
-                {
-                    self.profile.wakeup_errors += 1;
-                }
+            self.profile
+                .record_wakeup(false, true, wakeup_result.is_err());
+            if let Err(error) = wakeup_result {
                 drop(tx_guard);
                 #[cfg(feature = "profiling")]
-                self.record_submission(tx_start_cycles, original_batch_len, 0, 0);
+                self.profile
+                    .record_submission(tx_start_cycles, original_batch_len, 0);
                 return Err(error.into());
             }
             available = tx_guard.nb_free(original_batch_len as u32) as usize;
@@ -230,95 +372,30 @@ impl BatchTx for XSocketTx {
 
         #[cfg(feature = "profiling")]
         if napi_busy_poll && available < original_batch_len {
-            self.profile.admission_limited_calls += 1;
+            self.profile.record_admission_limited();
         }
         if available == 0 {
             drop(tx_guard);
             #[cfg(feature = "profiling")]
-            self.record_submission(tx_start_cycles, original_batch_len, 0, 0);
+            self.profile
+                .record_submission(tx_start_cycles, original_batch_len, 0);
             return Ok(0);
         }
 
         let count_to_send = original_batch_len.min(available);
-        let mut valid_to_send = 0;
         // Only initialize descriptors that will be submitted, avoiding a
         // MAX_BATCH_SIZE-sized memset for small bursts.
         let mut descs = [MaybeUninit::<FrameDesc>::uninit(); MAX_BATCH_SIZE];
-
-        let my_umem_addr = self.umem.as_ptr() as usize;
-        let my_umem_id = self.config.umem_config.group_id;
-        let registry_ptr = get_worker_frame_registry();
-
-        // Slice iteration avoids Option handling and per-PDU indexing checks.
-        // Group IDs identify the UMEM directly, saving a SystemBus pointer chase
-        // on the common path where packets already belong to this TX UMEM.
-        for pdu in batch.iter_mut().take(count_to_send) {
-            if pdu.umem_group_id() as usize != my_umem_id {
-                if registry_ptr.is_null() {
-                    break;
-                }
-                let headroom = pdu.w.headroom();
-                let len = pdu.w.data_len();
-                // UMEM groups may use different frame sizes. Preserve the
-                // unsent suffix if this packet cannot fit the destination.
-                if headroom > self.config.umem_config.frame_size as usize
-                    || len as usize > self.config.umem_config.frame_size as usize - headroom
-                {
-                    log::warn!("TX packet does not fit destination UMEM {}", my_umem_id);
-                    break;
-                }
-
-                // Allocate just a frame token: allocate_pdus_into creates a
-                // MAX_BATCH_SIZE temporary even for a single foreign packet.
-                // Constructing its PDU here avoids that per-packet stack work.
-                let mut tokens = [FrameToken::new(0, 0)];
-                // SAFETY: TLS points to this worker's live registry. End the
-                // mutable borrow before dropping the old PDU, whose destructor
-                // can access the same registry to release its original frame.
-                let (allocated, owner) = unsafe {
-                    let registry = &mut *registry_ptr;
-                    (
-                        registry.allocate_batch_into(my_umem_id, &mut tokens),
-                        registry.worker_id,
-                    )
-                };
-                if allocated == 0 {
-                    break;
-                }
-                let frame_size_log2 = self.config.umem_config.frame_size_log2;
-                let frame_addr =
-                    (u64::from(tokens[0].frame_index()) << frame_size_log2) + headroom as u64;
-                let new_pdu = Pdu::new(
-                    FrameDesc::new(frame_addr).with_length(len),
-                    tokens[0].umem_id(),
-                    owner as u8,
-                    Arc::as_ptr(&self.bus),
-                    frame_size_log2,
-                );
-
-                // SAFETY: The source PDU owns a live packet in its mapped UMEM;
-                // the destination is a newly allocated frame in a different
-                // UMEM. The fit check bounds the destination write, and the
-                // distinct mappings guarantee non-overlapping byte ranges.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        pdu.w.data_ptr(pdu.umem_addr()),
-                        new_pdu.w.data_ptr(my_umem_addr),
-                        len as usize,
-                    );
-                }
-                // Normal PDU drop returns the foreign frame to its owner.
-                *pdu = new_pdu;
-            }
-
-            descs[valid_to_send].write(pdu.to_frame_desc());
-            valid_to_send += 1;
-        }
+        let valid_to_send = self.prepare_descriptors(batch, count_to_send, &mut descs);
 
         if valid_to_send == 0 {
             drop(tx_guard);
             #[cfg(feature = "profiling")]
-            self.record_submission(tx_start_cycles, original_batch_len, 0, count_to_send);
+            {
+                self.profile.record_descriptor_shortfall(count_to_send);
+                self.profile
+                    .record_submission(tx_start_cycles, original_batch_len, 0);
+            }
             return Ok(0);
         }
 
@@ -333,34 +410,22 @@ impl BatchTx for XSocketTx {
 
         // NAPI mode explicitly services the posted burst below. Other modes
         // still need the ordinary NEED_WAKEUP notification after submission.
-        #[cfg(feature = "profiling")]
-        {
-            if !napi_busy_poll {
-                self.profile.wakeup_checks += 1;
-            }
-        }
-        let wakeup_result = if !napi_busy_poll && tx_guard.needs_wakeup() {
-            #[cfg(feature = "profiling")]
-            {
-                self.profile.wakeup_calls += 1;
-            }
-            let result = tx_guard.wakeup();
-            #[cfg(feature = "profiling")]
-            if result.is_err() {
-                self.profile.wakeup_errors += 1;
-            }
-            result
+        let should_wakeup = !napi_busy_poll && tx_guard.needs_wakeup();
+        let wakeup_result = if should_wakeup {
+            tx_guard.wakeup()
         } else {
             Ok(())
         };
+        #[cfg(feature = "profiling")]
+        self.profile
+            .record_wakeup(!napi_busy_poll, should_wakeup, wakeup_result.is_err());
         drop(tx_guard);
         self.total_sent_packets += sent;
         #[cfg(feature = "profiling")]
         if napi_busy_poll {
-            self.profile.inflight_high_watermark = self
-                .profile
-                .inflight_high_watermark
-                .max(self.total_sent_packets.saturating_sub(self.total_consumed));
+            self.profile.record_inflight_high_watermark(
+                self.total_sent_packets.saturating_sub(self.total_consumed),
+            );
         }
 
         // Commit ownership before any CQ drain: completed frames can be reused
@@ -369,21 +434,18 @@ impl BatchTx for XSocketTx {
         let mut result = finish_tx_submission(batch, sent, wakeup_result);
         if result.is_ok() && napi_busy_poll && sent > 0 {
             result = self
-                .service_queued_napi_tx(TxServicePhase::AfterSubmit)
-                .map(|()| sent)
+                .service_queued_napi_tx(TxServicePhase::AfterSubmit, None)
+                .map(|_| sent)
                 .map_err(Into::into);
         }
         #[cfg(feature = "profiling")]
         {
-            if sent < valid_to_send {
-                self.profile.produce_short_batches += 1;
-            }
-            self.record_submission(
-                tx_start_cycles,
-                original_batch_len,
-                sent,
-                count_to_send.saturating_sub(valid_to_send),
-            );
+            self.profile
+                .record_produce_short_batch(sent < valid_to_send);
+            self.profile
+                .record_descriptor_shortfall(count_to_send.saturating_sub(valid_to_send));
+            self.profile
+                .record_submission(tx_start_cycles, original_batch_len, sent);
         }
 
         result
@@ -415,25 +477,102 @@ fn finish_tx_submission(
 }
 
 impl XSocketTx {
-    #[cfg(feature = "profiling")]
-    fn record_submission(
-        &mut self,
-        start_cycles: u64,
-        offered: usize,
-        submitted: usize,
-        descriptor_shortfall: usize,
-    ) {
-        self.profile.tx_submit_cycles += read_tsc().saturating_sub(start_cycles);
-        self.profile.input_packets += offered as u64;
-        self.profile.submitted_packets += submitted as u64;
-        self.profile.unsubmitted_packets += offered.saturating_sub(submitted) as u64;
-        if offered > submitted {
-            self.profile.partial_batches += 1;
+    /// Translate foreign UMEM packets into this socket's UMEM for TX.
+    /// Returns false when this packet cannot be translated, so the caller
+    /// preserves it and the remainder of the batch for a later attempt.
+    #[cold]
+    #[inline(never)]
+    fn translate_or_copy_foreign_pdu(
+        &self,
+        pdu: &mut Pdu,
+        registry_ptr: *mut FrameRegistry,
+    ) -> bool {
+        let my_umem_id = self.config.umem_config.group_id;
+        if registry_ptr.is_null() {
+            return false;
         }
-        if offered > 0 && submitted == 0 {
-            self.profile.zero_submission_batches += 1;
+
+        let headroom = pdu.w.headroom();
+        let len = pdu.w.data_len();
+        // UMEM groups may use different frame sizes. Preserve the unsent
+        // suffix if this packet cannot fit the destination.
+        if headroom > self.config.umem_config.frame_size as usize
+            || len as usize > self.config.umem_config.frame_size as usize - headroom
+        {
+            log::warn!("TX packet does not fit destination UMEM {}", my_umem_id);
+            return false;
         }
-        self.profile.descriptor_shortfalls += descriptor_shortfall as u64;
+
+        // Allocate just a frame token: allocate_pdus_into creates a
+        // MAX_BATCH_SIZE temporary even for a single foreign packet.
+        // Constructing its PDU here avoids that per-packet stack work.
+        let mut tokens = [FrameToken::new(0, 0)];
+        // SAFETY: TLS points to this worker's live registry. End the mutable
+        // borrow before dropping the old PDU, whose destructor can access the
+        // same registry to release its original frame.
+        let (allocated, owner) = unsafe {
+            let registry = &mut *registry_ptr;
+            (
+                registry.allocate_batch_into(my_umem_id, &mut tokens),
+                registry.worker_id,
+            )
+        };
+        if allocated == 0 {
+            return false;
+        }
+
+        let my_umem_addr = self.umem.as_ptr() as usize;
+        let frame_size_log2 = self.config.umem_config.frame_size_log2;
+        let frame_addr = (u64::from(tokens[0].frame_index()) << frame_size_log2) + headroom as u64;
+        let new_pdu = Pdu::new(
+            FrameDesc::new(frame_addr).with_length(len),
+            tokens[0].umem_id(),
+            owner as u8,
+            Arc::as_ptr(&self.bus),
+            frame_size_log2,
+        );
+
+        // SAFETY: The source PDU owns a live packet in its mapped UMEM; the
+        // destination is a newly allocated frame in a different UMEM. The fit
+        // check bounds the destination write, and the distinct mappings
+        // guarantee non-overlapping byte ranges.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                pdu.w.data_ptr(pdu.umem_addr()),
+                new_pdu.w.data_ptr(my_umem_addr),
+                len as usize,
+            );
+        }
+        // Normal PDU drop returns the foreign frame to its owner.
+        *pdu = new_pdu;
+        true
+    }
+
+    /// Build the initialized prefix of TX descriptors, translating foreign
+    /// UMEM packets as needed. Stops at the first packet that cannot translate
+    /// so the original batch order and unsent suffix stay intact.
+    fn prepare_descriptors(
+        &self,
+        batch: &mut Batch,
+        count_to_send: usize,
+        descs: &mut [MaybeUninit<FrameDesc>; MAX_BATCH_SIZE],
+    ) -> usize {
+        let mut valid_to_send = 0;
+        let my_umem_id = self.config.umem_config.group_id;
+        let registry_ptr = get_worker_frame_registry();
+        // Slice iteration avoids Option handling and per-PDU indexing checks.
+        // Group IDs identify the UMEM directly, avoiding a SystemBus pointer
+        // chase on the common path where packets already belong to this UMEM.
+        for pdu in batch.iter_mut().take(count_to_send) {
+            if pdu.umem_group_id() as usize != my_umem_id
+                && !self.translate_or_copy_foreign_pdu(pdu, registry_ptr)
+            {
+                break;
+            }
+            descs[valid_to_send].write(pdu.to_frame_desc());
+            valid_to_send += 1;
+        }
+        valid_to_send
     }
 
     /// Rebind this half to the worker that takes ownership of it.
@@ -458,80 +597,79 @@ impl XSocketTx {
 
     /// Drive small batches promptly instead of waiting for a large ring to fill.
     /// A finite pass budget and early exit on no progress preserve worker fairness.
-    fn service_queued_napi_tx(&mut self, phase: TxServicePhase) -> std::io::Result<()> {
+    /// BeforeSubmit passes the free-slot count already read by transmit_batch.
+    /// Returns the most recent exact count for subsequent admission.
+    fn service_queued_napi_tx(
+        &mut self,
+        phase: TxServicePhase,
+        initial_free_slots: Option<usize>,
+    ) -> std::io::Result<Option<usize>> {
         let ring_size = self.config.tx_queue_size as usize;
-        for _ in 0..MAX_TX_SERVICE_PASSES {
+        let mut last_free_slots = None;
+        for pass in 0..MAX_TX_SERVICE_PASSES {
             let mut tx = self.tx_queue.lock();
-            let free_before = tx.nb_free_exact() as usize;
+            let free_before = if pass == 0 {
+                initial_free_slots.unwrap_or_else(|| tx.nb_free_exact() as usize)
+            } else {
+                tx.nb_free_exact() as usize
+            };
+            last_free_slots = Some(free_before);
             if free_before == ring_size && self.total_consumed >= self.total_sent_packets {
                 break;
             }
             let completed_before = self.total_consumed;
-            #[cfg(feature = "profiling")]
-            let idle = matches!(phase, TxServicePhase::Idle);
-            #[cfg(feature = "profiling")]
-            {
-                if idle {
-                    self.profile.idle_poll_calls += 1;
-                } else {
-                    self.profile.busy_poll_calls += 1;
-                    if free_before > 0 {
-                        self.profile.early_poll_calls += 1;
-                    }
-                    if matches!(phase, TxServicePhase::AfterSubmit) {
-                        self.profile.post_submit_services += 1;
-                    }
-                }
-                if self.config.tx_service == TxService::Sendto {
-                    self.profile.wakeup_calls += 1;
-                }
-            }
             let result = self.service_napi_tx(&mut tx);
             drop(tx);
             if let Err(error) = result {
                 #[cfg(feature = "profiling")]
-                {
-                    self.profile.busy_poll_errors += 1;
-                    if self.config.tx_service == TxService::Sendto {
-                        self.profile.wakeup_errors += 1;
-                    }
-                }
+                self.profile.record_poll_pass(
+                    phase,
+                    free_before,
+                    self.config.tx_service == TxService::Sendto,
+                    None,
+                );
                 return Err(error);
             }
             self.drain_completion_queue();
-            let free_after = self.tx_queue.lock().nb_free_exact() as usize;
-            let freed_slots = free_after.saturating_sub(free_before);
-            let progress = freed_slots > 0 || self.total_consumed > completed_before;
+            let completion_progress = self.total_consumed > completed_before;
+            // A CQ completion already proves progress. Read the TX consumer
+            // only when ring movement must be checked, when profiling needs
+            // the histogram bucket, or for BeforeSubmit's final admission.
+            let need_free_after = cfg!(feature = "profiling")
+                || !completion_progress
+                || (matches!(phase, TxServicePhase::BeforeSubmit)
+                    && pass + 1 == MAX_TX_SERVICE_PASSES);
+            let free_after = need_free_after.then(|| self.tx_queue.lock().nb_free_exact() as usize);
+            last_free_slots = free_after;
+            let freed_slots = free_after.map_or(0, |free| free.saturating_sub(free_before));
+            let progress = completion_progress || freed_slots > 0;
             #[cfg(feature = "profiling")]
-            if !idle {
-                self.profile.post_poll_free_slots_histogram[free_slot_bucket(free_after)] += 1;
-                self.profile.busy_poll_freed_slots += freed_slots as u64;
-                if progress {
-                    self.profile.busy_poll_progress += 1;
-                } else {
-                    self.profile.busy_poll_no_progress += 1;
-                }
-            }
+            self.profile.record_poll_pass(
+                phase,
+                free_before,
+                self.config.tx_service == TxService::Sendto,
+                Some(PollPassProgress {
+                    free_after: free_after.expect("profiling always reads post-service free slots"),
+                    freed_slots,
+                    made_progress: progress,
+                }),
+            );
             if !progress {
                 break;
             }
         }
-        // The phase is used only by the optional profiling counters.
-        #[cfg(not(feature = "profiling"))]
-        let _ = phase;
-        Ok(())
+        Ok(last_free_slots)
     }
 
     /// The caller already drained the CQ. Service any descriptors left in the
     /// TX ring, even if the generator no longer routes batches to this sink.
     fn service_idle_tx(&mut self) -> anyhow::Result<()> {
         #[cfg(feature = "profiling")]
-        {
-            self.profile.idle_calls += 1;
-        }
+        self.profile.record_idle_call();
         if self.config.poll_mode == "napi_busy_poll" {
             return self
-                .service_queued_napi_tx(TxServicePhase::Idle)
+                .service_queued_napi_tx(TxServicePhase::Idle, None)
+                .map(|_| ())
                 .map_err(Into::into);
         }
         let mut tx = self.tx_queue.lock();
@@ -541,16 +679,10 @@ impl XSocketTx {
             return Ok(());
         }
         if tx.needs_wakeup() {
-            #[cfg(feature = "profiling")]
-            {
-                self.profile.wakeup_calls += 1;
-            }
             let result = tx.wakeup();
             drop(tx);
             #[cfg(feature = "profiling")]
-            if result.is_err() {
-                self.profile.wakeup_errors += 1;
-            }
+            self.profile.record_wakeup(false, true, result.is_err());
             result?;
             self.drain_completion_queue();
         }
@@ -560,9 +692,7 @@ impl XSocketTx {
     /// Consumes frames that the NIC has finished transmitting.
     fn drain_completion_queue(&mut self) -> usize {
         #[cfg(feature = "profiling")]
-        {
-            self.profile.cq_drain_calls += 1;
-        }
+        self.profile.record_completion_drain_start();
         #[cfg(feature = "profiling")]
         let cq_start_cycles = read_tsc();
         let consumed = {
@@ -578,17 +708,15 @@ impl XSocketTx {
         if consumed == 0 {
             #[cfg(feature = "profiling")]
             {
-                self.profile.cq_empty_calls += 1;
-                self.profile.cq_drain_cycles += read_tsc().saturating_sub(cq_start_cycles);
+                self.profile.record_completion_drain_result(0);
+                self.profile
+                    .record_completion_drain_cycles(read_tsc().saturating_sub(cq_start_cycles));
             }
             return 0;
         }
         self.total_consumed += consumed;
         #[cfg(feature = "profiling")]
-        {
-            self.profile.cq_completed_frames += consumed as u64;
-            self.profile.cq_max_batch = self.profile.cq_max_batch.max(consumed);
-        }
+        self.profile.record_completion_drain_result(consumed);
 
         // Skip diagnostic division and bookkeeping when tracing is disabled.
         if log::log_enabled!(log::Level::Trace) {
@@ -613,15 +741,14 @@ impl XSocketTx {
         // exclusively accessed registry. as_mut handles the null fallback.
         let mut registry = unsafe { get_worker_frame_registry().as_mut() };
 
-        for &addr in &self.comp_descs_helper[..consumed] {
+        for completion_idx in 0..consumed {
+            let addr = self.comp_descs_helper[completion_idx];
             // Shift the 64-bit byte offset before narrowing; UMEM mappings can
             // exceed 4 GiB even though their frame indices still fit in u32.
             let local_idx = (addr >> frame_size_log2) as u32;
             let Some(frame) = self.bus.resolve_local_frame_idx(umem_id, local_idx) else {
                 #[cfg(feature = "profiling")]
-                {
-                    self.profile.cq_unresolved_frames += 1;
-                }
+                self.profile.record_unresolved_completion();
                 log::warn!(
                     "drain_completion_queue: no frame token for UMEM {}, local frame {}",
                     umem_id,
@@ -637,25 +764,56 @@ impl XSocketTx {
             }
             // Shared completion rings may contain another worker's frames;
             // always route those through the owning worker's SystemBus slot.
-            if self.bus.bus_senders[frame.worker_id]
-                .push(frame.frame_token)
-                .is_err()
-            {
+            self.queue_foreign_completion(frame.worker_id, frame.frame_token);
+        }
+        self.flush_foreign_completions();
+        #[cfg(feature = "profiling")]
+        self.profile
+            .record_completion_drain_cycles(read_tsc().saturating_sub(cq_start_cycles));
+        consumed
+    }
+
+    #[inline]
+    fn queue_foreign_completion(&mut self, worker_id: usize, token: FrameToken) {
+        if self.completion_return_batches[worker_id].is_full() {
+            self.flush_foreign_completions_for(worker_id);
+        }
+        let inserted = self.completion_return_batches[worker_id].push(token);
+        debug_assert!(inserted, "completion batch must accept a token");
+        if self.completion_return_batches[worker_id].is_full() {
+            // The queue operation is amortized across a compact group of tokens.
+            self.flush_foreign_completions_for(worker_id);
+        }
+    }
+
+    #[inline]
+    fn flush_foreign_completions(&mut self) {
+        for worker_id in 0..self.completion_return_batches.len() {
+            self.flush_foreign_completions_for(worker_id);
+        }
+    }
+
+    fn flush_foreign_completions_for(&mut self, worker_id: usize) {
+        if self.completion_return_batches[worker_id].is_empty() {
+            return;
+        }
+        let batch = std::mem::take(&mut self.completion_return_batches[worker_id]);
+        let queue = &self.bus.bus_senders[worker_id];
+        let batch = match queue.push(FrameReturnItem::Batch(batch)) {
+            Ok(()) => return,
+            Err(FrameReturnItem::Batch(batch)) => batch,
+            Err(FrameReturnItem::Single(_)) => unreachable!("pushed a batch queue item"),
+        };
+        // A consumer may free slots immediately after the batch push fails.
+        // Fall back to the original per-token return behavior before reporting leaks.
+        for token_idx in 0..batch.len() {
+            let token = batch.token_at(token_idx);
+            if queue.push(FrameReturnItem::Single(token)).is_err() {
                 #[cfg(feature = "profiling")]
-                {
-                    self.profile.cq_return_queue_full += 1;
-                }
-                log::error!(
-                    "CRITICAL: return queue full, frame token {} leaked!",
-                    frame.frame_token
-                );
+                self.profile.record_return_queue_full();
+                log::error!("CRITICAL: return queue full, frame token {} leaked!", token);
             }
         }
-        #[cfg(feature = "profiling")]
-        {
-            self.profile.cq_drain_cycles += read_tsc().saturating_sub(cq_start_cycles);
-        }
-        consumed
     }
 }
 impl Drop for XSocketTx {
@@ -678,51 +836,109 @@ impl Drop for XSocketTx {
                 .checked_div(self.profile.cq_completed_frames)
                 .unwrap_or(0);
             log::info!(
-                "TX profile {} queue {}: calls={}, input={}, submitted={}, unsubmitted={}, partial_batches={}, zero_submission_batches={}, free_slots_hist[0,1-127,128-255,256-511,512-1023,>=1024]={:?}, post_service_free_slots_hist={:?}, descriptor_shortfalls={}, produce_short_batches={}, tx_submit_cycles={}, cycles/input_packet={}, cycles/submitted_packet={}, napi_service[mode={},calls={},early={},post_submit={},progress={},no_progress={},freed_slots={},errors={}], tx_window[limit_max={},inflight_max={},limited_calls={}], idle[calls={},services={}], wakeup[checks={},calls={},errors={}]",
-                self.config.interface,
-                self.config.queue_id,
-                self.profile.calls,
-                self.profile.input_packets,
-                self.profile.submitted_packets,
-                self.profile.unsubmitted_packets,
-                self.profile.partial_batches,
-                self.profile.zero_submission_batches,
-                self.profile.free_slots_histogram,
-                self.profile.post_poll_free_slots_histogram,
-                self.profile.descriptor_shortfalls,
-                self.profile.produce_short_batches,
-                self.profile.tx_submit_cycles,
-                tx_cycles_per_input,
-                tx_cycles_per_submitted,
-                self.config.tx_service,
-                self.profile.busy_poll_calls,
-                self.profile.early_poll_calls,
-                self.profile.post_submit_services,
-                self.profile.busy_poll_progress,
-                self.profile.busy_poll_no_progress,
-                self.profile.busy_poll_freed_slots,
-                self.profile.busy_poll_errors,
-                self.profile.inflight_limit_max,
-                self.profile.inflight_high_watermark,
-                self.profile.admission_limited_calls,
-                self.profile.idle_calls,
-                self.profile.idle_poll_calls,
-                self.profile.wakeup_checks,
-                self.profile.wakeup_calls,
-                self.profile.wakeup_errors,
-            );
-            log::info!(
-                "TX CQ profile {} queue {}: drain_calls={}, empty_calls={}, completed_frames={}, max_completion_batch={}, unresolved_frames={}, return_queue_full={}, drain_cycles={}, cycles/completion={}",
-                self.config.interface,
-                self.config.queue_id,
-                self.profile.cq_drain_calls,
-                self.profile.cq_empty_calls,
-                self.profile.cq_completed_frames,
-                self.profile.cq_max_batch,
-                self.profile.cq_unresolved_frames,
-                self.profile.cq_return_queue_full,
-                self.profile.cq_drain_cycles,
-                cq_cycles_per_completion,
+                r#"TX profile: {interface} queue {queue}
+  TX submission
+    Calls                                {calls:>20}
+    Packets offered                      {offered:>20}
+    Packets submitted                    {submitted:>20}
+    Packets unsubmitted                  {unsubmitted:>20}
+    Partial batches                      {partial:>20}
+    Zero submission batches              {zero_submissions:>20}
+    Descriptor shortfalls                {descriptor_shortfalls:>20}
+    Produce short batches                {produce_short:>20}
+    TX submit cycles                     {submit_cycles:>20}
+    Cycles per input packet              {cycles_per_input:>20}
+    Cycles per submitted packet          {cycles_per_submitted:>20}
+
+  TX ring free slots histogram          Before service    After NAPI service
+      0                                   {free_before_0:>20}    {free_after_0:>20}
+      1-127                               {free_before_1:>20}    {free_after_1:>20}
+      128-255                             {free_before_2:>20}    {free_after_2:>20}
+      256-511                             {free_before_3:>20}    {free_after_3:>20}
+      512-1023                            {free_before_4:>20}    {free_after_4:>20}
+      >=1024                              {free_before_5:>20}    {free_after_5:>20}
+
+  NAPI service (mode: {tx_service})
+    Calls                                {service_calls:>20}
+    Early calls                          {early_calls:>20}
+    Post-submit services                 {post_submit:>20}
+    Progress calls                       {progress:>20}
+    No-progress calls                    {no_progress:>20}
+    Freed slots                          {freed_slots:>20}
+    Errors                               {service_errors:>20}
+
+  TX in-flight window
+    Limit maximum                       {limit_max:>20}
+    In-flight high watermark             {inflight_max:>20}
+    Admission-limited calls              {limited_calls:>20}
+
+  Idle service
+    Calls                                {idle_calls:>20}
+    NAPI services                        {idle_services:>20}
+
+  Wakeup
+    Checks                               {wakeup_checks:>20}
+    Calls                                {wakeup_calls:>20}
+    Errors                               {wakeup_errors:>20}
+
+  Completion queue
+    Drain calls                          {cq_calls:>20}
+    Empty calls                          {cq_empty:>20}
+    Completed frames                     {cq_completed:>20}
+    Maximum completion batch             {cq_max_batch:>20}
+    Unresolved frames                    {cq_unresolved:>20}
+    Return queue full                    {cq_return_full:>20}
+    Drain cycles                         {cq_cycles:>20}
+    Cycles per completion                {cycles_per_completion:>20}"#,
+                interface = self.config.interface,
+                queue = self.config.queue_id,
+                calls = self.profile.calls,
+                offered = self.profile.input_packets,
+                submitted = self.profile.submitted_packets,
+                unsubmitted = self.profile.unsubmitted_packets,
+                partial = self.profile.partial_batches,
+                zero_submissions = self.profile.zero_submission_batches,
+                descriptor_shortfalls = self.profile.descriptor_shortfalls,
+                produce_short = self.profile.produce_short_batches,
+                submit_cycles = self.profile.tx_submit_cycles,
+                cycles_per_input = tx_cycles_per_input,
+                cycles_per_submitted = tx_cycles_per_submitted,
+                free_before_0 = self.profile.free_slots_histogram[0],
+                free_before_1 = self.profile.free_slots_histogram[1],
+                free_before_2 = self.profile.free_slots_histogram[2],
+                free_before_3 = self.profile.free_slots_histogram[3],
+                free_before_4 = self.profile.free_slots_histogram[4],
+                free_before_5 = self.profile.free_slots_histogram[5],
+                free_after_0 = self.profile.post_poll_free_slots_histogram[0],
+                free_after_1 = self.profile.post_poll_free_slots_histogram[1],
+                free_after_2 = self.profile.post_poll_free_slots_histogram[2],
+                free_after_3 = self.profile.post_poll_free_slots_histogram[3],
+                free_after_4 = self.profile.post_poll_free_slots_histogram[4],
+                free_after_5 = self.profile.post_poll_free_slots_histogram[5],
+                tx_service = self.config.tx_service,
+                service_calls = self.profile.busy_poll_calls,
+                early_calls = self.profile.early_poll_calls,
+                post_submit = self.profile.post_submit_services,
+                progress = self.profile.busy_poll_progress,
+                no_progress = self.profile.busy_poll_no_progress,
+                freed_slots = self.profile.busy_poll_freed_slots,
+                service_errors = self.profile.busy_poll_errors,
+                limit_max = self.profile.inflight_limit_max,
+                inflight_max = self.profile.inflight_high_watermark,
+                limited_calls = self.profile.admission_limited_calls,
+                idle_calls = self.profile.idle_calls,
+                idle_services = self.profile.idle_poll_calls,
+                wakeup_checks = self.profile.wakeup_checks,
+                wakeup_calls = self.profile.wakeup_calls,
+                wakeup_errors = self.profile.wakeup_errors,
+                cq_calls = self.profile.cq_drain_calls,
+                cq_empty = self.profile.cq_empty_calls,
+                cq_completed = self.profile.cq_completed_frames,
+                cq_max_batch = self.profile.cq_max_batch,
+                cq_unresolved = self.profile.cq_unresolved_frames,
+                cq_return_full = self.profile.cq_return_queue_full,
+                cq_cycles = self.profile.cq_drain_cycles,
+                cycles_per_completion = cq_cycles_per_completion,
             );
         }
         log::debug!(
@@ -782,8 +998,14 @@ mod tests {
             assert!(bus.bus_senders[0].is_empty());
 
             batch.bulk_drop();
-            assert_eq!(bus.bus_senders[0].pop(), Some(FrameToken::new(0, 2)));
-            assert_eq!(bus.bus_senders[0].pop(), Some(FrameToken::new(0, 3)));
+            assert_eq!(
+                bus.bus_senders[0].pop(),
+                Some(FrameReturnItem::Single(FrameToken::new(0, 2)))
+            );
+            assert_eq!(
+                bus.bus_senders[0].pop(),
+                Some(FrameReturnItem::Single(FrameToken::new(0, 3)))
+            );
             assert!(bus.bus_senders[0].is_empty());
         });
     }
@@ -799,8 +1021,14 @@ mod tests {
             // Explicit cleanup (e.g. shutdown) must only return unsent frames,
             // even when a wakeup failed after submission.
             batch.clear();
-            assert_eq!(bus.bus_senders[0].pop(), Some(FrameToken::new(0, 2)));
-            assert_eq!(bus.bus_senders[0].pop(), Some(FrameToken::new(0, 3)));
+            assert_eq!(
+                bus.bus_senders[0].pop(),
+                Some(FrameReturnItem::Single(FrameToken::new(0, 2)))
+            );
+            assert_eq!(
+                bus.bus_senders[0].pop(),
+                Some(FrameReturnItem::Single(FrameToken::new(0, 3)))
+            );
             assert!(bus.bus_senders[0].is_empty());
         });
     }
@@ -825,7 +1053,10 @@ mod tests {
             assert_eq!(batch.len(), 4);
             batch.bulk_drop();
             for i in 0..4 {
-                assert_eq!(bus.bus_senders[0].pop(), Some(FrameToken::new(0, i)));
+                assert_eq!(
+                    bus.bus_senders[0].pop(),
+                    Some(FrameReturnItem::Single(FrameToken::new(0, i)))
+                );
             }
             assert!(bus.bus_senders[0].is_empty());
         });

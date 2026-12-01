@@ -46,11 +46,12 @@ partitions = 1
 iface = "enp2s0f0np0"
 queues = [0]
 umem = 0
-rxq_size = 32768
-txq_size = 32768
+rxq_size = 2048
+txq_size = 2048
 zerocopy = true
 xdp_mode = "auto"
 poll_mode = "napi_busy_poll"
+tx_service = "poll"
 napi_poll_timeout_ns = 2_050
 busy_poll_ns = 2_000
 busy_poll_budget = 512
@@ -60,8 +61,8 @@ busy_poll_budget = 512
 iface = "enp2s0f1np1"
 queues = [0]
 umem = 1
-rxq_size = 65536
-txq_size = 32768
+rxq_size = 2048
+txq_size = 2048
 zerocopy = true
 xdp_mode = "auto"
 poll_mode = "napi_busy_poll"
@@ -103,12 +104,12 @@ dst_mac = "44:49:88:06:63:39"
 src_ip = "10.10.10.222"
 
 [pipelines."generator_pipe".nodes."generator_engine".hot_node_data]
-generation_limit = "50000M"
+generation_limit = "1000M"
 generation_rate = "11000K"
 # batch_size_variance is an absolute +/- frame count; batch_size + variance must fit MAX_BATCH_SIZE.
 [pipelines."generator_pipe".nodes."generator_engine".args]
 umem = 0
-batch_size = 512
+batch_size = 256
 batch_size_variance = 32
 [pipelines."generator_pipe".nodes."generator_engine".hot_args]
 wasm_file_path = "$HOME/wabrix_prj/wabrix_plugins/target/wasm32-wasip2/release/generator_engine.wasm"

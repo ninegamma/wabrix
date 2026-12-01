@@ -6,7 +6,7 @@ schema_version = 1
 
 [wabrix.ifaces."enp2s0f0np0"]
 rxd = 8192
-txd = 8192
+txd = 1024
 irq_core = 2
 [wabrix.ifaces."enp2s0f0np0".napi]
 flush_timeout_ns = 60000
@@ -27,7 +27,7 @@ frame_count = 524288
 fq_size = 32768
 cq_size = 32768
 head_room = 128
-partitions = 2
+partitions = 1
 
 [wabrix.umem."1"]
 frame_size = 2048
@@ -46,7 +46,7 @@ partitions = 1
 [[wabrix.xsk]]
 
 iface = "enp2s0f0np0"
-queues = [0, 1]
+queues = [0]
 umem = 0
 rxq_size = 4096
 txq_size = 2048
@@ -54,8 +54,8 @@ zerocopy = true
 xdp_mode = "auto"
 poll_mode = "napi_busy_poll"
 tx_service = "poll"
-#tx_inflight_limit = 184
-napi_poll_timeout_ns = 2_050
+#tx_inflight_limit = 128
+napi_poll_timeout_ns = 500
 busy_poll_ns = 2_000
 busy_poll_budget = 512
 
@@ -65,7 +65,7 @@ iface = "enp2s0f1np1"
 queues = [0]
 umem = 1
 rxq_size = 4096
-txq_size = 1024
+txq_size = 2048
 zerocopy = true
 xdp_mode = "auto"
 poll_mode = "napi_busy_poll"
@@ -78,11 +78,6 @@ core = 2
 [wabrix.workers."0".partitions."0"]
 count = 1
 
-[wabrix.workers."2"]
-core = 4
-[wabrix.workers."2".partitions."0"]
-count = 1
-
 [wabrix.workers."1"]
 core = 3
 [wabrix.workers."1".partitions."1"]
@@ -92,8 +87,8 @@ count = 1
 # ===================================================================
 # PIPELINE: generator
 # ===================================================================
-workers = [0, 2]
-poll_frequency = 50000
+workers = [0]
+poll_frequency = 80000
 [pipelines."generator_pipe".desired_state]
 mode = "running"
 delay_ms = 1000
@@ -107,20 +102,18 @@ mode = "running"
 [pipelines."generator_pipe".nodes."generator_engine".node_data]
 prot = "UDP"
 dst_ip = "10.10.10.31"
-#src_mac = "44:49:88:06:63:38"
 src_mac = "10:70:fd:0a:71:40"
-#dst_mac = "44:49:88:06:63:39"
 dst_mac = "10:70:fd:0a:71:41"
 src_ip = "10.10.10.222"
 
 [pipelines."generator_pipe".nodes."generator_engine".hot_node_data]
 generation_limit = "100M"
-generation_rate = "5000K"
+generation_rate = "8400K"
 
 # batch_size_variance is an absolute +/- frame count; batch_size + variance must fit MAX_BATCH_SIZE.
 [pipelines."generator_pipe".nodes."generator_engine".args]
 umem = 0
-batch_size = 256
+batch_size = 184
 batch_size_variance = 0
 [pipelines."generator_pipe".nodes."generator_engine".hot_args]
 wasm_file_path = "$HOME/wabrix_prj/wabrix_plugins/target/wasm32-wasip2/release/generator_engine.wasm"
@@ -128,7 +121,7 @@ wasm_file_path = "$HOME/wabrix_prj/wabrix_plugins/target/wasm32-wasip2/release/g
 [pipelines."generator_pipe".nodes."tx_f0np0"]
 type = "BatchTxNode"
 routes = []
-queues = [0, 1]
+queues = [0]
 [pipelines."generator_pipe".nodes."tx_f0np0".args]
 interface = "enp2s0f0np0"
 sink_type = "xsk"

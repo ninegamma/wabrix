@@ -17,6 +17,8 @@ use wabrix_base::common::formatting::PreciseSeparator;
 #[cfg(feature = "profiling")]
 use wabrix_base::frame_registry::get_tsc_frequency;
 use wabrix_base::frame_registry::get_worker_frame_registry;
+#[cfg(test)]
+use wabrix_base::frame_registry::FrameReturnItem;
 use wabrix_base::interface::Pdu;
 use wabrix_base::system::rdtsc_us;
 use wabrix_base::{FrameOwnerLookup, RuntimeUmemConfig, SystemBus};
@@ -1650,10 +1652,22 @@ mod tests {
                 assert_eq!(pdu.data_len(), desc.length());
             }
             batch.bulk_drop();
-            assert_eq!(bus.bus_senders[0].pop(), Some(FrameToken::new(0, 0)));
-            assert_eq!(bus.bus_senders[0].pop(), Some(FrameToken::new(0, 1)));
-            assert_eq!(bus.bus_senders[1].pop(), Some(FrameToken::new(0, 2)));
-            assert_eq!(bus.bus_senders[1].pop(), Some(FrameToken::new(0, 3)));
+            assert_eq!(
+                bus.bus_senders[0].pop(),
+                Some(FrameReturnItem::Single(FrameToken::new(0, 0)))
+            );
+            assert_eq!(
+                bus.bus_senders[0].pop(),
+                Some(FrameReturnItem::Single(FrameToken::new(0, 1)))
+            );
+            assert_eq!(
+                bus.bus_senders[1].pop(),
+                Some(FrameReturnItem::Single(FrameToken::new(0, 2)))
+            );
+            assert_eq!(
+                bus.bus_senders[1].pop(),
+                Some(FrameReturnItem::Single(FrameToken::new(0, 3)))
+            );
             assert!(bus.bus_senders.iter().all(|queue| queue.is_empty()));
         });
     }
