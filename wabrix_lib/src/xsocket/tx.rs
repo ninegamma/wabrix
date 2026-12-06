@@ -300,39 +300,54 @@ impl BatchTx for XSocketTx {
             result?;
             return Ok(0);
         }
-        let mut tx_guard = self.tx_queue.lock();
-        let napi_busy_poll = self.config.poll_mode == "napi_busy_poll";
+        if self.config.poll_mode == "napi_busy_poll" {
+            self.transmit_batch_napi(batch, original_batch_len)
+        } else {
+            self.transmit_batch_userspace(batch, original_batch_len)
+        }
+    }
+
+    fn sink_id(&self) -> String {
+        self.config.interface.clone()
+    }
+}
+
+impl XSocketTx {
+    /// NAPI busy-poll transmit path. Exact ring occupancy drives admission so
+    /// the poll loop only runs when it can actually make room.
+    fn transmit_batch_napi(
+        &mut self,
+        batch: &mut Batch,
+        original_batch_len: usize,
+    ) -> anyhow::Result<usize> {
+        #[cfg(feature = "profiling")]
+        let tx_start_cycles = read_tsc();
+        #[cfg(not(feature = "profiling"))]
+        let _tx_start_cycles: u64 = 0;
+        // Snapshot the in-flight counters once and reuse them for admission
+        // and the backlog probe below; nothing mutates them before produce, so
+        // re-reading the fields would only add a load on every batch.
+        let submitted = self.total_sent_packets;
+        let completed = self.total_consumed;
         let ring_size = self.config.tx_queue_size as usize;
         let inflight_limit =
             tx_inflight_limit(ring_size, original_batch_len, self.config.tx_inflight_limit);
-        let mut free_slots = if napi_busy_poll {
-            // Exact occupancy avoids both admitting a large backlog and
-            // retrying against an unnecessarily stale consumer cache line.
-            tx_guard.nb_free_exact() as usize
-        } else {
-            tx_guard.nb_free(original_batch_len as u32) as usize
-        };
+        let mut tx_guard = self.tx_queue.lock();
+        // Exact occupancy avoids both admitting a large backlog and retrying
+        // against an unnecessarily stale consumer cache line.
+        let mut free_slots = tx_guard.nb_free_exact() as usize;
         #[cfg(feature = "profiling")]
         self.profile
-            .record_free_slots(free_slots, napi_busy_poll, inflight_limit);
+            .record_free_slots(free_slots, true, inflight_limit);
 
-        let mut available = if napi_busy_poll {
-            tx_admission_slots(
-                ring_size,
-                free_slots,
-                self.total_sent_packets,
-                self.total_consumed,
-                inflight_limit,
-            )
-        } else {
-            free_slots
-        };
-        let has_outstanding_tx =
-            self.total_sent_packets > self.total_consumed || free_slots < ring_size;
+        let mut available =
+            tx_admission_slots(ring_size, free_slots, submitted, completed, inflight_limit);
         // A configured cap can be smaller than the burst. Submit its first
         // portion immediately when the window is empty; polling first in that
-        // case adds a syscall without creating any room.
-        if napi_busy_poll && available < original_batch_len && has_outstanding_tx {
+        // case adds a syscall without creating any room. The backlog probe uses
+        // the snapshot and short-circuits: on the steady-state batch (available
+        // >= len) it is never evaluated.
+        if available < original_batch_len && (submitted > completed || free_slots < ring_size) {
             drop(tx_guard);
             let serviced_free_slots =
                 match self.service_queued_napi_tx(TxServicePhase::BeforeSubmit, Some(free_slots)) {
@@ -346,7 +361,7 @@ impl BatchTx for XSocketTx {
                 };
             tx_guard = self.tx_queue.lock();
             // The service loop already read the TX consumer after its final
-            // pass. Only refresh if it returned without a post-service read.
+            // pass and may have advanced total_consumed via CQ drain, so reload.
             free_slots = serviced_free_slots.unwrap_or_else(|| tx_guard.nb_free_exact() as usize);
             available = tx_admission_slots(
                 ring_size,
@@ -355,25 +370,13 @@ impl BatchTx for XSocketTx {
                 self.total_consumed,
                 inflight_limit,
             );
-        } else if !napi_busy_poll && free_slots == 0 {
-            let wakeup_result = tx_guard.wakeup();
-            #[cfg(feature = "profiling")]
-            self.profile
-                .record_wakeup(false, true, wakeup_result.is_err());
-            if let Err(error) = wakeup_result {
-                drop(tx_guard);
-                #[cfg(feature = "profiling")]
-                self.profile
-                    .record_submission(tx_start_cycles, original_batch_len, 0);
-                return Err(error.into());
-            }
-            available = tx_guard.nb_free(original_batch_len as u32) as usize;
         }
-
         #[cfg(feature = "profiling")]
-        if napi_busy_poll && available < original_batch_len {
+        if available < original_batch_len {
             self.profile.record_admission_limited();
         }
+        // Nothing is admissible: return before building descriptors or touching
+        // the ring, avoiding even an empty produce path.
         if available == 0 {
             drop(tx_guard);
             #[cfg(feature = "profiling")]
@@ -383,6 +386,7 @@ impl BatchTx for XSocketTx {
         }
 
         let count_to_send = original_batch_len.min(available);
+
         // Only initialize descriptors that will be submitted, avoiding a
         // MAX_BATCH_SIZE-sized memset for small bursts.
         let mut descs = [MaybeUninit::<FrameDesc>::uninit(); MAX_BATCH_SIZE];
@@ -408,21 +412,14 @@ impl BatchTx for XSocketTx {
         // forgotten below; the NIC owns those frames until CQ completion.
         let sent = unsafe { tx_guard.produce(descs) };
 
-        // NAPI mode explicitly services the posted burst below. Other modes
-        // still need the ordinary NEED_WAKEUP notification after submission.
-        let should_wakeup = !napi_busy_poll && tx_guard.needs_wakeup();
-        let wakeup_result = if should_wakeup {
-            tx_guard.wakeup()
-        } else {
-            Ok(())
-        };
+        // NAPI busy-poll services the posted burst below instead of issuing a
+        // NEED_WAKEUP, so no wakeup accounting applies on this path.
         #[cfg(feature = "profiling")]
-        self.profile
-            .record_wakeup(!napi_busy_poll, should_wakeup, wakeup_result.is_err());
+        self.profile.record_wakeup(false, false, false);
         drop(tx_guard);
         self.total_sent_packets += sent;
         #[cfg(feature = "profiling")]
-        if napi_busy_poll {
+        {
             self.profile.record_inflight_high_watermark(
                 self.total_sent_packets.saturating_sub(self.total_consumed),
             );
@@ -431,8 +428,8 @@ impl BatchTx for XSocketTx {
         // Commit ownership before any CQ drain: completed frames can be reused
         // immediately by their owning worker. Error cleanup must never still
         // see those submitted PDUs in this batch.
-        let mut result = finish_tx_submission(batch, sent, wakeup_result);
-        if result.is_ok() && napi_busy_poll && sent > 0 {
+        let mut result = finish_tx_submission(batch, sent, Ok(()));
+        if result.is_ok() && sent > 0 {
             result = self
                 .service_queued_napi_tx(TxServicePhase::AfterSubmit, None)
                 .map(|_| sent)
@@ -440,8 +437,7 @@ impl BatchTx for XSocketTx {
         }
         #[cfg(feature = "profiling")]
         {
-            self.profile
-                .record_produce_short_batch(sent < valid_to_send);
+            self.profile.record_produce_short_batch(sent < valid_to_send);
             self.profile
                 .record_descriptor_shortfall(count_to_send.saturating_sub(valid_to_send));
             self.profile
@@ -451,8 +447,99 @@ impl BatchTx for XSocketTx {
         result
     }
 
-    fn sink_id(&self) -> String {
-        self.config.interface.clone()
+    /// Userspace TX ring path (no busy-poll service loop). The kernel advances
+    /// the consumer only after a NEED_WAKEUP wakeup, so an empty ring is retried
+    /// with nb_free rather than polled.
+    fn transmit_batch_userspace(
+        &mut self,
+        batch: &mut Batch,
+        original_batch_len: usize,
+    ) -> anyhow::Result<usize> {
+        #[cfg(feature = "profiling")]
+        let tx_start_cycles = read_tsc();
+        #[cfg(not(feature = "profiling"))]
+        let _tx_start_cycles: u64 = 0;
+        let mut tx_guard = self.tx_queue.lock();
+        // nb_free uses the cached consumer count; ordinary userspace rings rely
+        // on NEED_WAKEUP wakeups to drain, so a stale read costs one syscall.
+        #[cfg(feature = "profiling")]
+        let inflight_limit =
+            tx_inflight_limit(self.config.tx_queue_size as usize, original_batch_len,
+                self.config.tx_inflight_limit);
+        let mut free_slots = tx_guard.nb_free(original_batch_len as u32) as usize;
+        #[cfg(feature = "profiling")]
+        self.profile
+            .record_free_slots(free_slots, false, inflight_limit);
+
+        if free_slots == 0 {
+            let wakeup_result = tx_guard.wakeup();
+            #[cfg(feature = "profiling")]
+            self.profile.record_wakeup(false, true, wakeup_result.is_err());
+            if let Err(error) = wakeup_result {
+                drop(tx_guard);
+                #[cfg(feature = "profiling")]
+                self.profile
+                    .record_submission(tx_start_cycles, original_batch_len, 0);
+                return Err(error.into());
+            }
+            free_slots = tx_guard.nb_free(original_batch_len as u32) as usize;
+        }
+
+        let count_to_send = original_batch_len.min(free_slots);
+
+        // Only initialize descriptors that will be submitted, avoiding a
+        // MAX_BATCH_SIZE-sized memset for small bursts.
+        let mut descs = [MaybeUninit::<FrameDesc>::uninit(); MAX_BATCH_SIZE];
+        let valid_to_send = self.prepare_descriptors(batch, count_to_send, &mut descs);
+
+        if valid_to_send == 0 {
+            drop(tx_guard);
+            #[cfg(feature = "profiling")]
+            {
+                self.profile.record_descriptor_shortfall(count_to_send);
+                self.profile
+                    .record_submission(tx_start_cycles, original_batch_len, 0);
+            }
+            return Ok(0);
+        }
+
+        // SAFETY: Only the initialized prefix is exposed as FrameDesc values.
+        let descs = unsafe {
+            std::slice::from_raw_parts(descs.as_ptr().cast::<FrameDesc>(), valid_to_send)
+        };
+        // SAFETY: Every descriptor belongs to this queue's UMEM, and the batch
+        // owns these frames until submission. Only the submitted prefix is
+        // forgotten below; the NIC owns those frames until CQ completion.
+        let sent = unsafe { tx_guard.produce(descs) };
+
+        // Userspace rings still need the ordinary NEED_WAKEUP notification after
+        // a posted burst so the kernel drains the TX ring.
+        let should_wakeup = tx_guard.needs_wakeup();
+        let wakeup_result = if should_wakeup {
+            tx_guard.wakeup()
+        } else {
+            Ok(())
+        };
+        #[cfg(feature = "profiling")]
+        self.profile
+            .record_wakeup(true, should_wakeup, wakeup_result.is_err());
+        drop(tx_guard);
+        self.total_sent_packets += sent;
+
+        // Commit ownership before any CQ drain: completed frames can be reused
+        // immediately by their owning worker. Error cleanup must never still
+        // see those submitted PDUs in this batch.
+        let result = finish_tx_submission(batch, sent, wakeup_result);
+        #[cfg(feature = "profiling")]
+        {
+            self.profile.record_produce_short_batch(sent < valid_to_send);
+            self.profile
+                .record_descriptor_shortfall(count_to_send.saturating_sub(valid_to_send));
+            self.profile
+                .record_submission(tx_start_cycles, original_batch_len, sent);
+        }
+
+        result
     }
 }
 
