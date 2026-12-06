@@ -16,7 +16,7 @@ use xsk_core::{CompQueue, FillQueue, FrameDesc, TxQueue, Umem};
 
 const LOG_INTERVAL_C_F_QUEUE_PACKETS: usize = 100;
 const DEFAULT_MAX_TX_IN_FLIGHT: usize = 768;
-const MAX_TX_SERVICE_PASSES: usize = 8;
+const MAX_TX_SERVICE_PASSES: usize = 2;
 
 /// Bound queued + NIC-owned frames independently of the allocated ring size.
 /// A ring-sized backlog costs milliseconds; a burst-sized window keeps work

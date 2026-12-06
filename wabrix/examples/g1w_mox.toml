@@ -54,7 +54,7 @@ zerocopy = true
 xdp_mode = "auto"
 poll_mode = "napi_busy_poll"
 tx_service = "poll"
-#tx_inflight_limit = 128
+tx_inflight_limit = 208
 napi_poll_timeout_ns = 500
 busy_poll_ns = 2_000
 busy_poll_budget = 512
@@ -108,7 +108,7 @@ src_ip = "10.10.10.222"
 
 [pipelines."generator_pipe".nodes."generator_engine".hot_node_data]
 generation_limit = "100M"
-generation_rate = "8400K"
+generation_rate = "8900K"
 
 # batch_size_variance is an absolute +/- frame count; batch_size + variance must fit MAX_BATCH_SIZE.
 [pipelines."generator_pipe".nodes."generator_engine".args]
