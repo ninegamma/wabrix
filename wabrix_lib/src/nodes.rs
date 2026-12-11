@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Result};
 use crossbeam_utils::CachePadded;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "profiling")]
 use std::arch::x86_64::_rdtsc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

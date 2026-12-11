@@ -426,9 +426,11 @@ impl FrameRegistry {
 
                 if *refcount == 0 {
                     log::error!(
-                        "🔥 CRITICAL: Prevented Double-Free of frame local_idx={} in UMEM {}!",
+                        "🔥 CRITICAL: Prevented Double-Free of frame local_idx={} in UMEM {} on worker {} (return_queue_depth={})!",
                         frame_token.frame_index(),
-                        umem_id
+                        umem_id,
+                        self.worker_id,
+                        self.return_queue.len()
                     );
                     return;
                 }

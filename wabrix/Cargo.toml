@@ -28,6 +28,7 @@ performance = []
 profiling = []
 runtime-diagnostics = ["wabrix_lib/runtime-diagnostics"]
 default = ["profiling"]
+#default = []
 # This says: "The wasm feature for wabrix activates the wasm feature for wabrix_lib"
 wasm = ["wabrix_lib/wasm"]
 

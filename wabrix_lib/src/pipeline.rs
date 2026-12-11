@@ -873,6 +873,10 @@ impl PipelineFactory {
 pub struct PipelineRunner {
     /// The pipeline name (for logging/debugging)
     name: String,
+    /// Position of this runner within its owning pipeline's `workers` list.
+    /// Combined with `name`, uniquely identifies one instance; the worker/core is
+    /// derived as `workers[instance_index]`. Used for pure-pipeline addressing.
+    instance_index: u32,
     /// Worker ID this pipeline belongs to
     worker_id: usize,
     /// Vector of nodes indexed by NodeId
@@ -918,6 +922,8 @@ pub struct PipelineRunner {
     tsc_freq: u64,
     /// RCU handle for this pipeline's hot config — poll_frequency is read from here at runtime
     pipeline_rcu: Arc<ArcSwap<HotPipelineConfig>>,
+    /// Set by a control event to request that this runner stop and log its stats.
+    requested_stop: bool,
 }
 
 impl PipelineRunner {
@@ -967,9 +973,17 @@ impl PipelineRunner {
             .map(|(index, _)| index)
             .collect();
 
+        // Every node in one runner shares the same pipeline and instance index;
+        // derive it from the first identity so callers need not pass it explicitly.
+        let instance_index = node_identities
+            .first()
+            .map(|identity| identity.instance_index)
+            .unwrap_or_default();
+
         let branch_stack = Vec::with_capacity(nodes.len());
         Ok(PipelineRunner {
             name,
+            instance_index,
             worker_id,
             nodes,
             source_indices,
@@ -995,7 +1009,60 @@ impl PipelineRunner {
             timer_poll_interval_cycles: 0,
             tsc_freq,
             pipeline_rcu,
+            requested_stop: false,
         })
+    }
+
+    /// Request that this runner stop at the next control boundary and log its stats.
+    pub fn request_stop(&mut self) {
+        if !self.requested_stop {
+            self.requested_stop = true;
+            log::info!(
+                "Worker {} pipeline '{}' (instance {}) received stop request",
+                self.worker_id,
+                self.name,
+                self.instance_index
+            );
+        }
+    }
+
+    /// Whether a stop was requested for this runner.
+    pub fn stop_requested(&self) -> bool {
+        self.requested_stop
+    }
+
+    /// The position of this instance within its owning pipeline's `workers` list.
+    pub fn instance_index(&self) -> u32 {
+        self.instance_index
+    }
+
+    /// True when `pattern` selects this runner's pipeline instance, regardless of any
+    /// node segments. The first two segments are the pipeline name and instance index;
+    /// node fields (if present) only narrow which nodes within the runner are addressed.
+    fn address_targets_this_instance(&self, pattern: &str) -> bool {
+        if pattern == "*" || pattern.is_empty() {
+            return true;
+        }
+        let parts: Vec<&str> = pattern.split('/').collect();
+        // The grammar requires at least {pipeline}/{instance}.
+        if parts.len() < 2 {
+            return false;
+        }
+        let name_matches =
+            parts[0] == "*" || parts[0].eq_ignore_ascii_case(self.name.as_str());
+        let instance_matches = parts[1] == "*"
+            || parts[1].eq_ignore_ascii_case(self.instance_index.to_string().as_str());
+        name_matches && instance_matches
+    }
+
+    /// True when `pattern` is a pipeline-level address (exactly two segments) that does
+    /// not name any node. Such addresses target the runner itself and are not forwarded.
+    fn is_pipeline_only_address(pattern: &str) -> bool {
+        if pattern == "*" || pattern.is_empty() {
+            return false;
+        }
+        let parts: Vec<&str> = pattern.split('/').collect();
+        parts.len() == 2
     }
 
     /// PRIVATE HELPER: Resolves the Directive chain through the DAG.
@@ -1145,6 +1212,22 @@ impl PipelineRunner {
                 self.wasm_reload_controller.poll_ready(&mut self.nodes);
             }
 
+            // A WASM guest may request its own pipeline to stop via the
+            // engine-control interface. Poll every WasmEngine node's shared flag and
+            // fold it into the same retirement + stats-logging path as a StopPipeline.
+            #[cfg(feature = "wasm")]
+            {
+                for node in &self.nodes {
+                    let any_ref = &**node as &dyn std::any::Any;
+                    if let Some(engine) = any_ref.downcast_ref::<WasmEngine>() {
+                        if engine.guest_stop_requested() && !self.requested_stop {
+                            self.request_stop();
+                            break;
+                        }
+                    }
+                }
+            }
+
             for timer_pos in 0..self.timer_indices.len() {
                 // Timers can generate packets too. Do not overwrite the held
                 // batch or admit more traffic while a TX branch is blocked.
@@ -1165,8 +1248,26 @@ impl PipelineRunner {
             // =========================================================
             //    CONTROL EVENTS: Runner acts as the Router
             // =========================================================
-            if let Some(rx) = &mut self.control_rx {
-                while let Ok(event) = rx.try_recv() {
+            let drained: Vec<Arc<ControlEvent>> = match &mut self.control_rx {
+                Some(rx) => std::iter::from_fn(|| rx.try_recv().ok()).collect(),
+                None => Vec::new(),
+            };
+            if !drained.is_empty() {
+                for event in drained {
+                    // Runner-level routing: a StopPipeline that selects this instance
+                    // requests a stop for the whole runner.
+                    if event.opcode == StandardOpcode::StopPipeline as u32
+                        && self.address_targets_this_instance(&event.address_pattern)
+                    {
+                        self.request_stop();
+                    }
+
+                    // A pure pipeline-level address ({pipeline}/{instance}) targets the
+                    // runner itself, not its nodes; do not forward it to any node.
+                    if Self::is_pipeline_only_address(&event.address_pattern) {
+                        continue;
+                    }
+
                     for (idx, identity) in self.node_identities.iter().enumerate() {
                         if !identity.matches_pattern(&event.address_pattern) {
                             continue;
@@ -1663,6 +1764,9 @@ pub fn spawn_worker_pipelines(
         let mut idle_streaks = vec![0u32; num_pipelines];
         // skip_counters tracks how many loop iterations we should skip this pipeline
         let mut skip_counters = vec![0u32; num_pipelines];
+        // Tracks pipelines that have been stopped on request and retired from scheduling.
+        // Their stats are logged once at the moment of stop and not again at shutdown.
+        let mut retired = vec![false; num_pipelines];
         // Thread-level idle tracker
         let _global_idle_spins = 0u32;
         // The maximum number of consecutive loops to skip a dead pipeline.
@@ -1723,6 +1827,25 @@ pub fn spawn_worker_pipelines(
             let mut _work_done_this_tick = false;
 
             for i in 0..num_pipelines {
+                // Pipelines stopped on request are retired and no longer scheduled.
+                if retired[i] {
+                    continue;
+                }
+                // A stop requested during the previous iteration (a StopPipeline control
+                // event is drained inside run_iteration) retires this runner: log its stats
+                // exactly once, then skip scheduling it thereafter.
+                if runners[i].stop_requested() {
+                    let stats = runners[i].stats();
+                    info!(
+                        "Worker {} pipeline '{}' (instance {}) stopping on request.",
+                        worker_id,
+                        stats.pipeline_name,
+                        runners[i].instance_index()
+                    );
+                    stats.print_stats(worker_id);
+                    retired[i] = true;
+                    continue;
+                }
                 // If this pipeline is being penalized for being empty, skip it
                 if !runners[i].has_timer_nodes() && skip_counters[i] > 0 {
                     skip_counters[i] -= 1;
@@ -1794,8 +1917,15 @@ pub fn spawn_worker_pipelines(
             iteration_count += 1;
         }
 
-        // Collect final statistics
-        let stats: Vec<PipelineStats> = runners.iter_mut().map(|r| r.stats()).collect();
+        // Collect final statistics. Pipelines retired on request already had their
+        // stats logged at the moment of stop, so they are excluded here to avoid
+        // double-logging them again in main.rs's shutdown summary.
+        let stats: Vec<PipelineStats> = runners
+            .iter_mut()
+            .enumerate()
+            .filter(|(i, _)| !retired[*i])
+            .map(|(_, r)| r.stats())
+            .collect();
 
         log::trace!(
             "Worker {} stopped after {} iterations",

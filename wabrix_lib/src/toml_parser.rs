@@ -2645,6 +2645,7 @@ impl WabricksConfig {
                         state: NodeDynamicState::default(),
                         node_instance_id: NodeInstanceId::new(
                             node_index as u32,
+                            worker_idx_in_pipeline as u32,
                             worker_id as u32,
                             pipeline_conf.name.clone(),
                             node_conf.id.clone(),
@@ -2804,6 +2805,11 @@ mod tests {
                 { id = 0, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 },
                 { id = 0, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
+
+            workers = [
+                { id = 0, core = 0 }
+            ]
+
             [[wabrix.xsk]]
             iface = "lo"
                 queues = [0]
@@ -2811,10 +2817,6 @@ mod tests {
                 rxq_size = 1024
                 txq_size = 1024
                 zerocopy = true
-
-            workers = [
-                { id = 0, core = 0 }
-            ]
         "#;
 
         let config = parse_config_fixture(toml_str).unwrap();
@@ -2837,6 +2839,11 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 8192, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
+
+            workers = [
+                { id = 0, core = 0 }
+            ]
+
             [[wabrix.xsk]]
             iface = "lo"
                 queues = [0]
@@ -2844,10 +2851,6 @@ mod tests {
                 rxq_size = 1024
                 txq_size = 1024
                 zerocopy = true
-
-            workers = [
-                { id = 0, core = 0 }
-            ]
 
             [pipelines."main"]
             workers = [0]
@@ -3021,6 +3024,11 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2000, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
+
+            workers = [
+                { id = 0, core = 0 }
+            ]
+
             [[wabrix.xsk]]
             iface = "lo"
                 queues = [0]
@@ -3028,10 +3036,6 @@ mod tests {
                 rxq_size = 1024
                 txq_size = 1024
                 zerocopy = true
-
-            workers = [
-                { id = 0, core = 0 }
-            ]
         "#;
 
         let config = parse_config_fixture(toml_str).unwrap();
@@ -3051,6 +3055,11 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
+
+            workers = [
+                { id = 0, core = 0 }
+            ]
+
             [[wabrix.xsk]]
             iface = "eth1"
                 queues = [0]
@@ -3058,10 +3067,6 @@ mod tests {
                 rxq_size = 1024
                 txq_size = 1024
                 zerocopy = true
-
-            workers = [
-                { id = 0, core = 0 }
-            ]
         "#;
 
         let config = parse_config_fixture(toml_str).unwrap();
@@ -3086,6 +3091,11 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
+
+            workers = [
+                { id = 0, core = 0 }
+            ]
+
             [[wabrix.xsk]]
             iface = "lo"
                 queues = [0]
@@ -3093,10 +3103,6 @@ mod tests {
                 rxq_size = 1024
                 txq_size = 1024
                 zerocopy = true
-
-            workers = [
-                { id = 0, core = 0 }
-            ]
         "#;
 
         let config = parse_config_fixture(toml_str).unwrap();
@@ -3119,6 +3125,11 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
+
+            workers = [
+                { id = 0, core = 0 }
+            ]
+
             [[wabrix.xsk]]
             iface = "lo"
                 queues = [0]
@@ -3126,10 +3137,6 @@ mod tests {
                 rxq_size = 1000
                 txq_size = 1024
                 zerocopy = true
-
-            workers = [
-                { id = 0, core = 0 }
-            ]
         "#;
 
         let config = parse_config_fixture(toml_str).unwrap();
@@ -3152,6 +3159,11 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 2048 }
             ]
+
+            workers = [
+                { id = 0, core = 0 }
+            ]
+
             [[wabrix.xsk]]
             iface = "lo"
                 queues = [0]
@@ -3159,10 +3171,6 @@ mod tests {
                 rxq_size = 1024
                 txq_size = 1024
                 zerocopy = true
-
-            workers = [
-                { id = 0, core = 0 }
-            ]
         "#;
 
         let config = parse_config_fixture(toml_str).unwrap();
@@ -3183,6 +3191,14 @@ mod tests {
                 { id = 0, frame_size = 2048, frame_count = 8192, fq_size = 4096, cq_size = 4096, head_room = 128 },
                 { id = 1, frame_size = 2048, frame_count = 8192, fq_size = 4096, cq_size = 4096, head_room = 128 }
             ]
+
+            workers = [
+                { id = 0, core = 0 },
+                { id = 1, core = 1 },
+                { id = 2, core = 2 },
+                { id = 3, core = 3 }
+            ]
+
             [[wabrix.xsk]]
             iface = "lo"
                 queues = [0, 1]
@@ -3199,13 +3215,6 @@ mod tests {
                 rxq_size = 4096
                 txq_size = 4096
                 zerocopy = true
-
-            workers = [
-                { id = 0, core = 0 },
-                { id = 1, core = 1 },
-                { id = 2, core = 2 },
-                { id = 3, core = 3 }
-            ]
         "#;
 
         let config = parse_config_fixture(toml_str).unwrap();
@@ -3227,6 +3236,11 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
+
+            workers = [
+                { id = 0, core = 0 }
+            ]
+
             [[wabrix.xsk]]
             iface = "lo"
                 queues = []
@@ -3234,10 +3248,6 @@ mod tests {
                 rxq_size = 1024
                 txq_size = 1024
                 zerocopy = true
-
-            workers = [
-                { id = 0, core = 0 }
-            ]
         "#;
 
         let config = parse_config_fixture(toml_str).unwrap();
@@ -3261,6 +3271,9 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
+
+            workers = []
+
             [[wabrix.xsk]]
             iface = "lo"
                 queues = [0]
@@ -3268,8 +3281,6 @@ mod tests {
                 rxq_size = 1024
                 txq_size = 1024
                 zerocopy = true
-
-            workers = []
         "#;
 
         let config = parse_config_fixture(toml_str).unwrap();
@@ -3292,6 +3303,12 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 4096, fq_size = 1024, cq_size = 1024, head_room = 128 }
             ]
+
+            workers = [
+                { id = 0, core = 0 },
+                { id = 1, core = 1 }
+            ]
+
             [[wabrix.xsk]]
             iface = "lo"
                 queues = [0, 1]
@@ -3299,11 +3316,6 @@ mod tests {
                 rxq_size = 1024
                 txq_size = 1024
                 zerocopy = true
-
-            workers = [
-                { id = 0, core = 0 },
-                { id = 1, core = 1 }
-            ]
 
             [pipelines."pipeline_a"]
             workers = [0]
@@ -3739,6 +3751,11 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 18432, fq_size = 4096, cq_size = 4096, head_room = 128, partitions = 3 }
             ]
+
+            workers = [
+                { id = 0, core = 0 }
+            ]
+
             [[wabrix.xsk]]
             iface = "lo"
                 queues = [0]
@@ -3746,10 +3763,6 @@ mod tests {
                 rxq_size = 1024
                 txq_size = 1024
                 zerocopy = true
-
-            workers = [
-                { id = 0, core = 0 }
-            ]
         "#;
 
         let config = parse_config_fixture(toml_str).unwrap();
@@ -3767,6 +3780,11 @@ mod tests {
             umem = [
                 { id = 0, frame_size = 2048, frame_count = 16384, fq_size = 4096, cq_size = 4096, head_room = 128, partitions = 0 }
             ]
+
+            workers = [
+                { id = 0, core = 0 }
+            ]
+
             [[wabrix.xsk]]
             iface = "lo"
                 queues = [0]
@@ -3774,10 +3792,6 @@ mod tests {
                 rxq_size = 1024
                 txq_size = 1024
                 zerocopy = true
-
-            workers = [
-                { id = 0, core = 0 }
-            ]
         "#;
 
         let config = parse_config_fixture(toml_str).unwrap();
@@ -3949,7 +3963,7 @@ mod tests {
         head_room = 128
         partitions = 1
 
-        [[wabrix.xsk]]
+            [[wabrix.xsk]]
 
         iface = "lo"
         queues = [0]

@@ -6,7 +6,7 @@ schema_version = 1
 
 [wabrix.ifaces."enp2s0f0np0"]
 rxd = 8192
-txd = 8192
+txd = 2048
 irq_core = 2
 [wabrix.ifaces."enp2s0f0np0".napi]
 flush_timeout_ns = 60000
@@ -54,7 +54,7 @@ zerocopy = true
 xdp_mode = "auto"
 poll_mode = "napi_busy_poll"
 tx_service = "poll"
-#tx_inflight_limit = 184
+tx_inflight_limit = 228
 napi_poll_timeout_ns = 2_050
 busy_poll_ns = 2_000
 busy_poll_budget = 512
@@ -113,12 +113,12 @@ src_ip = "10.10.10.222"
 
 [pipelines."generator_pipe".nodes."generator_engine".hot_node_data]
 generation_limit = "100M"
-generation_rate = "5000K"
+generation_rate = "9000K"
 
 # batch_size_variance is an absolute +/- frame count; batch_size + variance must fit MAX_BATCH_SIZE.
 [pipelines."generator_pipe".nodes."generator_engine".args]
 umem = 0
-batch_size = 256
+batch_size = 196
 batch_size_variance = 0
 [pipelines."generator_pipe".nodes."generator_engine".hot_args]
 wasm_file_path = "$HOME/wabrix_prj/wabrix_plugins/target/wasm32-wasip2/release/generator_engine.wasm"
@@ -140,7 +140,7 @@ routes = []
 # PIPELINE: inspector
 # ===================================================================
 workers = [1]
-poll_frequency = 2000
+poll_frequency = 1000
 [pipelines."inspector_pipe".desired_state]
 mode = "running"
 
@@ -150,7 +150,7 @@ routes = ["rx_parser"]
 queues = [0]
 [pipelines."inspector_pipe".nodes."rx_f1np1".args]
 interface = "enp2s0f1np1"
-batch_size = 768
+batch_size = 512
 rx_timestamp = "cache_preferred"
 
 [pipelines."inspector_pipe".nodes."rx_parser"]

@@ -2,7 +2,7 @@ use super::{XdpSocketConfig, MAX_FILL};
 use crate::{Batch, BatchRx};
 use log::trace;
 #[cfg(feature = "profiling")]
-use log::{debug, info};
+use log::debug;
 use rustix::event::{poll, PollFd, PollFlags};
 use rustix::io::Errno;
 #[cfg(feature = "profiling")]
@@ -556,6 +556,13 @@ impl XSocketRx {
                 trace!(
                     "replenish_fill_queue: Returning frame token {} to local stash",
                     frame_token
+                );
+                // DIAG: mark unsubmitted fill-ring frames that are about to be re-released.
+                log::debug!(
+                    "[RXDIAG] replenish returning UNSUBMITTED frame {:?} (produced={}, batch_size={})",
+                    frame_token,
+                    produced,
+                    actual_batch
                 );
                 frame_registry.release_local(frame_token);
             }
@@ -1359,6 +1366,24 @@ impl BatchRx for XSocketRx {
 
 impl Drop for XSocketRx {
     fn drop(&mut self) {
+        // NOTE: This socket performs no teardown work here. Owned frames were
+        // already returned to their owners through the SystemBus during normal
+        // processing, and any sockets this RX half was split from own their own
+        // resources. The entirety of `Drop` below is therefore debug/diagnostics
+        // reporting only — it exists solely to summarize what happened on this
+        // queue after it has gone quiet.
+        self.log_drop_debug_report();
+    }
+}
+
+impl XSocketRx {
+    /// Emits the drop-time diagnostics for a retired RX socket.
+    ///
+    /// Everything in here is used purely for debugging and profiling; none of it
+    /// affects packet ownership, memory lifetime, or any functional teardown. It
+    /// can be compiled out wholesale by disabling the `profiling` feature (the
+    /// detailed report) or dropping log verbosity below DEBUG (both reports).
+    fn log_drop_debug_report(&mut self) {
         #[cfg(feature = "profiling")]
         {
             let target_hits_percent = if self.rx_batch_top_up_calls == 0 {
@@ -1417,12 +1442,16 @@ impl Drop for XSocketRx {
                 }
             }
 
-            info!(
-                "{}: RX successful-call packet distribution: {} calls, {} packets; individual sizes below 0.5% are merged into adjacent ranges",
-                self.source_id(),
-                successful_calls,
-                self.total_received
-            );
+            // Skip the summary when no RX calls completed; a zero-call, zero-packet
+            // distribution carries no signal and only adds noise to the log.
+            if successful_calls > 0 {
+                debug!(
+                    "{}: RX successful-call packet distribution: {} calls, {} packets; individual sizes below 0.5% are merged into adjacent ranges",
+                    self.source_id(),
+                    successful_calls,
+                    self.total_received
+                );
+            }
 
             let mut packet_count = if successful_calls == 0 {
                 MAX_BATCH_SIZE + 1

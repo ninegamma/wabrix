@@ -128,8 +128,10 @@ pub fn reconcile_config(
                     PipelineLifecycle::Paused | PipelineLifecycle::Stopping => 0,
                 };
                 generated_events.push(Arc::new(ControlEvent {
+                    // Reconciliation operates at config level and has no per-instance
+                    // knowledge, so it addresses every instance via a wildcard index.
                     address_pattern: format!(
-                        "*/{}/{}/{}",
+                        "{}/*/{}/{}",
                         target_pipeline.name, target_node.id, target_node.node_type
                     ),
                     opcode: StandardOpcode::SetOperationalState as u32,
@@ -180,7 +182,7 @@ pub fn reconcile_config(
                     Ok(bytes) => {
                         let event = ControlEvent {
                             address_pattern: format!(
-                                "*/{}/{}/{}",
+                                "{}/*/{}/{}",
                                 target_pipeline.name, target_node.id, target_node.node_type
                             ),
                             opcode: OPCODE_HOT_WASM_UPDATE,
@@ -464,7 +466,7 @@ mod tests {
         };
 
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].address_pattern, "*/p0/n0/WasmEngine");
+        assert_eq!(events[0].address_pattern, "p0/*/n0/WasmEngine");
         assert_eq!(events[0].opcode, StandardOpcode::UpdateConfiguration as u32);
         let payload = postcard::from_bytes::<HotWasmPayload>(&events[0].payload).unwrap();
         assert_eq!(payload.updates.get("wasm_file_path").unwrap(), "new.wasm");

@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use wabrix_api::BatchMetadata;
@@ -819,17 +819,32 @@ pub struct MyHostState {
     pub ctx: WasiCtx,
     pub table: ResourceTable,
     pub umem: Arc<UmemHandle>, // Allows plugin host-calls to see UMEM info
+    /// Set when this instance's guest calls `engine-control.request-pipeline-stop`.
+    /// Shared with the owning WasmEngine node so the runner can observe it.
+    shared_stop: Arc<AtomicBool>,
     pub(crate) shared_state_attachment: Option<AttachedSharedState>,
 }
 
 impl MyHostState {
-    pub fn new(ctx: WasiCtx, table: ResourceTable, umem: Arc<UmemHandle>) -> Self {
+    pub fn new(
+        ctx: WasiCtx,
+        table: ResourceTable,
+        umem: Arc<UmemHandle>,
+        shared_stop: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             ctx,
             table,
             umem,
+            shared_stop,
             shared_state_attachment: None,
         }
+    }
+
+    /// Whether a stop was requested by this instance's guest. Used to hand the
+    /// signal back up to the runner.
+    pub fn stop_requested(&self) -> bool {
+        self.shared_stop.load(Ordering::Acquire)
     }
 }
 
@@ -897,6 +912,14 @@ impl crate::wasm_engine::wabrix::plugins::shared_state::Host for MyHostState {
                 upgrade_required: state.upgrade_required,
             },
         )
+    }
+}
+
+impl crate::wasm_engine::wabrix::plugins::engine_control::Host for MyHostState {
+    fn request_pipeline_stop(&mut self) -> bool {
+        // Only the first request transitions from false to true; subsequent calls
+        // report that a stop is already pending so the plugin can avoid redundant work.
+        !self.shared_stop.swap(true, Ordering::AcqRel)
     }
 }
 

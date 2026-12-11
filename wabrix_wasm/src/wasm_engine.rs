@@ -76,6 +76,9 @@ pub struct WasmEngine {
     /// Set permanently true after WASM returns a malformed response.
     /// All further WASM calls are skipped to prevent SIGSEGV from bad UMEM writes.
     poisoned: bool,
+    /// Shared with this instance's runtime host state; set when the guest calls
+    /// `engine-control.request-pipeline-stop`. Read by the runner to retire the pipeline.
+    stop_flag: Arc<std::sync::atomic::AtomicBool>,
     timer_diagnostics: FinalTimerDiagnostics,
 }
 
@@ -208,9 +211,10 @@ impl WasmEngine {
         // 5. Create the Store
         // This is where the magic happens: Wasmtime calls our `XdpMemoryCreator`
         // in the background to hand out the zero-copy UMEM handle.
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut store = Store::new(
             manager.engine(),
-            MyHostState::new(wasi_ctx, ResourceTable::new(), partition_handle.clone()),
+            MyHostState::new(wasi_ctx, ResourceTable::new(), partition_handle.clone(), stop_flag.clone()),
         );
 
         // 6. Instantiate the plugin.
@@ -315,8 +319,14 @@ impl WasmEngine {
             mailbox_offset,
             umem_id,
             poisoned: false,
+            stop_flag,
             timer_diagnostics: final_timer_diagnostics,
         })
+    }
+
+    /// Whether this instance's guest requested its pipeline to stop.
+    pub fn guest_stop_requested(&self) -> bool {
+        self.stop_flag.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn reload_spec(&self) -> WasmReloadSpec {

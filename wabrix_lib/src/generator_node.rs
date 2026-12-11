@@ -74,6 +74,7 @@ pub struct GeneratorNode {
     dst_mac: MacAddr6,
     next_log_threshold: u64,
     scratch_pdus: [core::mem::MaybeUninit<Pdu>; MAX_BATCH_SIZE],
+    #[cfg(feature = "profiling")]
     total_cycles: u64,
     // new fields for GUI controlled generator
     state: GenState,
@@ -83,6 +84,10 @@ pub struct GeneratorNode {
     // telemetry atomics shared with TelemetryRegistry
     tm_total: Arc<CachePadded<AtomicU64>>,
     tm_this_run: Arc<CachePadded<AtomicU64>>,
+    // Exposed to the telemetry registry as the "total_cycles" counter and
+    // consumed by external metrics/GUI readers. Not written under --no-profiling,
+    // so silence dead-code there while keeping the shared-interface field.
+    #[cfg_attr(not(feature = "profiling"), allow(dead_code))]
     tm_avg_cycles: Arc<CachePadded<AtomicU64>>,
     tm_pps: Arc<CachePadded<AtomicU64>>,
     tm_is_running: Arc<AtomicBool>,
@@ -149,7 +154,13 @@ impl GeneratorNode {
                 .build();
             let mut store = Store::new(
                 manager.engine(),
-                MyHostState::new(wasi_ctx, ResourceTable::new(), partition_handle.clone()),
+                MyHostState::new(
+                    wasi_ctx,
+                    ResourceTable::new(),
+                    partition_handle.clone(),
+                    // Deprecated generator world has no engine-control import; supply an inert flag.
+                    Arc::default(),
+                ),
             );
 
             let bindings = GeneratorPlugin::instantiate(&mut store, &component, manager.linker())
@@ -189,6 +200,7 @@ impl GeneratorNode {
             dst_ip,
             next_log_threshold: 0,
             scratch_pdus: unsafe { MaybeUninit::uninit().assume_init() },
+            #[cfg(feature = "profiling")]
             total_cycles: 0,
             state: if autostart {
                 GenState::Generating
@@ -343,6 +355,7 @@ impl Node for GeneratorNode {
     }
 
     fn process(&mut self, batch: &mut Batch) -> Directive {
+        #[cfg(feature = "profiling")]
         let start_cycles = unsafe { _rdtsc() };
 
         // =========================================================
@@ -617,8 +630,11 @@ impl Node for GeneratorNode {
                 }
             }
 
-            self.tm_avg_cycles
-                .store(self.total_cycles, Ordering::Relaxed);
+            #[cfg(feature = "profiling")]
+            {
+                self.tm_avg_cycles
+                    .store(self.total_cycles, Ordering::Relaxed);
+            }
 
             const LOG_INTERVAL: u64 = 1_000_000;
             if self.total_generated >= self.next_log_threshold {
@@ -630,8 +646,11 @@ impl Node for GeneratorNode {
                 self.next_log_threshold += LOG_INTERVAL;
             }
 
-            let end_cycles = unsafe { _rdtsc() };
-            self.total_cycles += end_cycles - start_cycles;
+            #[cfg(feature = "profiling")]
+            {
+                let end_cycles = unsafe { _rdtsc() };
+                self.total_cycles += end_cycles - start_cycles;
+            }
 
             Directive::Next((&self.next_node).into())
         } else {
@@ -648,6 +667,7 @@ impl Node for GeneratorNode {
         Some(self.batch_size)
     }
 
+    #[cfg(feature = "profiling")]
     fn profiling_cycles(&self) -> u64 {
         self.total_cycles
     }

@@ -44,6 +44,22 @@ fn tx_admission_slots(
     free_slots.min(limit.saturating_sub(outstanding))
 }
 
+/// True when reaping completions could unblock admission: in-flight frames are
+/// already within one more batch of the configured window. Used to skip the
+/// post-submit service (which peeks and drains the completion queue) whenever a
+/// full next batch would still fit, so we do not pay an empty CQ peek per submit.
+#[inline]
+fn admission_needs_drain(
+    outstanding: usize,
+    ring_size: usize,
+    batch_len: usize,
+    configured_limit: Option<u32>,
+) -> bool {
+    let limit = tx_inflight_limit(ring_size, batch_len, configured_limit);
+    // Drain only when a full next batch would breach the window.
+    outstanding.saturating_add(batch_len) >= limit
+}
+
 #[derive(Clone, Copy)]
 enum TxServicePhase {
     BeforeSubmit,
@@ -67,6 +83,7 @@ fn poll_tx_fd(fd: BorrowedFd<'_>, timeout_ns: u64) -> std::io::Result<bool> {
 #[derive(Default)]
 pub(super) struct TxQueueProfile {
     calls: u64,
+    empty_calls: u64,
     input_packets: u64,
     submitted_packets: u64,
     unsubmitted_packets: u64,
@@ -276,13 +293,7 @@ pub struct XSocketTx {
 
 impl BatchTx for XSocketTx {
     fn transmit_batch(&mut self, batch: &mut Batch) -> anyhow::Result<usize> {
-        let original_batch_len = batch.len();
-        // Avoid the CQ lock and consume call on idle empty batches. Outstanding
-        // submissions still require an initial drain; idle TX service below
-        // remains responsible for any queued descriptors.
-        if original_batch_len > 0 || self.total_sent_packets != self.total_consumed {
-            self.drain_completion_queue();
-        }
+        self.drain_completion_queue();
 
         #[cfg(feature = "profiling")]
         {
@@ -291,7 +302,11 @@ impl BatchTx for XSocketTx {
         #[cfg(feature = "profiling")]
         let tx_start_cycles = read_tsc();
 
-        if original_batch_len == 0 {
+        if batch.len() == 0 {
+            #[cfg(feature = "profiling")]
+            {
+                self.profile.empty_calls += 1;
+            }
             // Generation can stop with descriptors still queued or a full CQ.
             // Periodic empty calls reclaim CQ space and service that final tail.
             let result = self.service_idle_tx();
@@ -301,9 +316,9 @@ impl BatchTx for XSocketTx {
             return Ok(0);
         }
         if self.config.poll_mode == "napi_busy_poll" {
-            self.transmit_batch_napi(batch, original_batch_len)
+            self.transmit_batch_napi(batch)
         } else {
-            self.transmit_batch_userspace(batch, original_batch_len)
+            self.transmit_batch_userspace(batch)
         }
     }
 
@@ -313,13 +328,17 @@ impl BatchTx for XSocketTx {
 }
 
 impl XSocketTx {
+
     /// NAPI busy-poll transmit path. Exact ring occupancy drives admission so
     /// the poll loop only runs when it can actually make room.
     fn transmit_batch_napi(
         &mut self,
         batch: &mut Batch,
-        original_batch_len: usize,
     ) -> anyhow::Result<usize> {
+        // Snapshot the originally requested length once at entry; the batch is
+        // drained/cleared on submit, so admission and profiling below must use
+        // this original value rather than re-reading a mutated batch.
+        let batch_len = batch.len();
         #[cfg(feature = "profiling")]
         let tx_start_cycles = read_tsc();
         #[cfg(not(feature = "profiling"))]
@@ -331,7 +350,7 @@ impl XSocketTx {
         let completed = self.total_consumed;
         let ring_size = self.config.tx_queue_size as usize;
         let inflight_limit =
-            tx_inflight_limit(ring_size, original_batch_len, self.config.tx_inflight_limit);
+            tx_inflight_limit(ring_size, batch_len, self.config.tx_inflight_limit);
         let mut tx_guard = self.tx_queue.lock();
         // Exact occupancy avoids both admitting a large backlog and retrying
         // against an unnecessarily stale consumer cache line.
@@ -347,7 +366,7 @@ impl XSocketTx {
         // case adds a syscall without creating any room. The backlog probe uses
         // the snapshot and short-circuits: on the steady-state batch (available
         // >= len) it is never evaluated.
-        if available < original_batch_len && (submitted > completed || free_slots < ring_size) {
+        if available < batch_len && (submitted > completed || free_slots < ring_size) {
             drop(tx_guard);
             let serviced_free_slots =
                 match self.service_queued_napi_tx(TxServicePhase::BeforeSubmit, Some(free_slots)) {
@@ -355,7 +374,7 @@ impl XSocketTx {
                     Err(error) => {
                         #[cfg(feature = "profiling")]
                         self.profile
-                            .record_submission(tx_start_cycles, original_batch_len, 0);
+                            .record_submission(tx_start_cycles, batch_len, 0);
                         return Err(error.into());
                     }
                 };
@@ -372,7 +391,7 @@ impl XSocketTx {
             );
         }
         #[cfg(feature = "profiling")]
-        if available < original_batch_len {
+        if available < batch_len {
             self.profile.record_admission_limited();
         }
         // Nothing is admissible: return before building descriptors or touching
@@ -381,11 +400,11 @@ impl XSocketTx {
             drop(tx_guard);
             #[cfg(feature = "profiling")]
             self.profile
-                .record_submission(tx_start_cycles, original_batch_len, 0);
+                .record_submission(tx_start_cycles, batch_len, 0);
             return Ok(0);
         }
 
-        let count_to_send = original_batch_len.min(available);
+        let count_to_send = batch_len.min(available);
 
         // Only initialize descriptors that will be submitted, avoiding a
         // MAX_BATCH_SIZE-sized memset for small bursts.
@@ -398,7 +417,7 @@ impl XSocketTx {
             {
                 self.profile.record_descriptor_shortfall(count_to_send);
                 self.profile
-                    .record_submission(tx_start_cycles, original_batch_len, 0);
+                    .record_submission(tx_start_cycles, batch_len, 0);
             }
             return Ok(0);
         }
@@ -430,10 +449,24 @@ impl XSocketTx {
         // see those submitted PDUs in this batch.
         let mut result = finish_tx_submission(batch, sent, Ok(()));
         if result.is_ok() && sent > 0 {
-            result = self
-                .service_queued_napi_tx(TxServicePhase::AfterSubmit, None)
-                .map(|_| sent)
-                .map_err(Into::into);
+            // Drain-on-pressure: only run post-submit service (which peeks and
+            // reaps the completion queue) when in-flight frames are near the
+            // admission window. When outstanding is well below it there are no
+            // completions worth reaping yet; draining just pays an empty CQ peek
+            // per submit (~94% of drains return 0 at this ring depth). The next
+            // BeforeSubmit or idle pass reclaims whatever completed by then.
+            let outstanding = self.total_sent_packets.saturating_sub(self.total_consumed);
+            if admission_needs_drain(
+                outstanding,
+                ring_size,
+                batch_len,
+                self.config.tx_inflight_limit,
+            ) {
+                result = self
+                    .service_queued_napi_tx(TxServicePhase::AfterSubmit, None)
+                    .map(|_| sent)
+                    .map_err(Into::into);
+            }
         }
         #[cfg(feature = "profiling")]
         {
@@ -441,7 +474,7 @@ impl XSocketTx {
             self.profile
                 .record_descriptor_shortfall(count_to_send.saturating_sub(valid_to_send));
             self.profile
-                .record_submission(tx_start_cycles, original_batch_len, sent);
+                .record_submission(tx_start_cycles, batch_len, sent);
         }
 
         result
@@ -453,8 +486,11 @@ impl XSocketTx {
     fn transmit_batch_userspace(
         &mut self,
         batch: &mut Batch,
-        original_batch_len: usize,
     ) -> anyhow::Result<usize> {
+        // Snapshot the originally requested length once at entry; the batch is
+        // drained/cleared on submit, so admission and profiling below must use
+        // this original value rather than re-reading a mutated batch.
+        let batch_len = batch.len();
         #[cfg(feature = "profiling")]
         let tx_start_cycles = read_tsc();
         #[cfg(not(feature = "profiling"))]
@@ -464,9 +500,9 @@ impl XSocketTx {
         // on NEED_WAKEUP wakeups to drain, so a stale read costs one syscall.
         #[cfg(feature = "profiling")]
         let inflight_limit =
-            tx_inflight_limit(self.config.tx_queue_size as usize, original_batch_len,
+            tx_inflight_limit(self.config.tx_queue_size as usize, batch_len,
                 self.config.tx_inflight_limit);
-        let mut free_slots = tx_guard.nb_free(original_batch_len as u32) as usize;
+        let mut free_slots = tx_guard.nb_free(batch_len as u32) as usize;
         #[cfg(feature = "profiling")]
         self.profile
             .record_free_slots(free_slots, false, inflight_limit);
@@ -479,13 +515,13 @@ impl XSocketTx {
                 drop(tx_guard);
                 #[cfg(feature = "profiling")]
                 self.profile
-                    .record_submission(tx_start_cycles, original_batch_len, 0);
+                    .record_submission(tx_start_cycles, batch_len, 0);
                 return Err(error.into());
             }
-            free_slots = tx_guard.nb_free(original_batch_len as u32) as usize;
+            free_slots = tx_guard.nb_free(batch_len as u32) as usize;
         }
 
-        let count_to_send = original_batch_len.min(free_slots);
+        let count_to_send = batch_len.min(free_slots);
 
         // Only initialize descriptors that will be submitted, avoiding a
         // MAX_BATCH_SIZE-sized memset for small bursts.
@@ -498,7 +534,7 @@ impl XSocketTx {
             {
                 self.profile.record_descriptor_shortfall(count_to_send);
                 self.profile
-                    .record_submission(tx_start_cycles, original_batch_len, 0);
+                    .record_submission(tx_start_cycles, batch_len, 0);
             }
             return Ok(0);
         }
@@ -536,7 +572,7 @@ impl XSocketTx {
             self.profile
                 .record_descriptor_shortfall(count_to_send.saturating_sub(valid_to_send));
             self.profile
-                .record_submission(tx_start_cycles, original_batch_len, sent);
+                .record_submission(tx_start_cycles, batch_len, sent);
         }
 
         result
@@ -705,9 +741,8 @@ impl XSocketTx {
                 break;
             }
             let completed_before = self.total_consumed;
-            let result = self.service_napi_tx(&mut tx);
-            drop(tx);
-            if let Err(error) = result {
+            // Record the poll pass before propagating any error, then bail out.
+            if let Err(error) = &self.service_napi_tx(&mut tx) {
                 #[cfg(feature = "profiling")]
                 self.profile.record_poll_pass(
                     phase,
@@ -715,8 +750,9 @@ impl XSocketTx {
                     self.config.tx_service == TxService::Sendto,
                     None,
                 );
-                return Err(error);
+                return Err(std::io::Error::new(error.kind(), error.to_string()));
             }
+            drop(tx);
             self.drain_completion_queue();
             let completion_progress = self.total_consumed > completed_before;
             // A CQ completion already proves progress. Read the TX consumer
@@ -905,6 +941,23 @@ impl XSocketTx {
 }
 impl Drop for XSocketTx {
     fn drop(&mut self) {
+        // NOTE: This socket performs no teardown work here. Owned frames were
+        // already returned to their owners through the SystemBus as TX completions,
+        // and this TX half does not own shared resources on its own. The entirety of
+        // `Drop` below is therefore debug/diagnostics reporting only — it exists solely
+        // to summarize what happened on this queue after it has gone quiet.
+        self.log_drop_debug_report();
+    }
+}
+
+impl XSocketTx {
+    /// Emits the drop-time diagnostics for a retired TX socket.
+    ///
+    /// Everything in here is used purely for debugging and profiling; none of it
+    /// affects packet ownership, memory lifetime, or any functional teardown. It can
+    /// be compiled out wholesale by disabling the `profiling` feature (the detailed
+    /// report) or dropping log verbosity below INFO/DEBUG.
+    fn log_drop_debug_report(&mut self) {
         #[cfg(feature = "profiling")]
         {
             let tx_cycles_per_input = self
@@ -926,6 +979,7 @@ impl Drop for XSocketTx {
                 r#"TX profile: {interface} queue {queue}
   TX submission
     Calls                                {calls:>20}
+    Non-empty/Empty batches              {non_empty_calls:>20} / Empty {empty_calls}
     Packets offered                      {offered:>20}
     Packets submitted                    {submitted:>20}
     Packets unsubmitted                  {unsubmitted:>20}
@@ -980,6 +1034,8 @@ impl Drop for XSocketTx {
                 interface = self.config.interface,
                 queue = self.config.queue_id,
                 calls = self.profile.calls,
+                empty_calls = self.profile.empty_calls,
+                non_empty_calls = self.profile.calls - self.profile.empty_calls,
                 offered = self.profile.input_packets,
                 submitted = self.profile.submitted_packets,
                 unsubmitted = self.profile.unsubmitted_packets,

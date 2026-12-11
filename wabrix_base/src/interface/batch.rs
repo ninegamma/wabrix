@@ -76,6 +76,12 @@ unsafe fn bulk_drop_slice(ptr: *mut MaybeUninit<Pdu>, count: usize) {
                 if pdu.try_umem_addr().is_some() {
                     let frame_token = pdu.to_frame_token();
                     trace!("bulk_drop_slice: Returning frame {} to local stash", frame_token);
+                    // DIAG: annotate the DropNode bulk-drop release origin.
+                    log::debug!(
+                        "[RXDIAG] bulk_drop_slice releasing LOCAL frame {:?} on worker {}",
+                        frame_token,
+                        registry.worker_id
+                    );
                     registry.release_local(frame_token);
                 } else {
                     log::error!(

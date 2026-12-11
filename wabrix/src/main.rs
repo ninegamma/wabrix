@@ -209,7 +209,7 @@ fn dispatch_cli_line(
             false
         }
         _ => {
-            println!("Unknown command. Use: start, stop, apply <file>, check, ctrl <address> <opcode> [payload_bytes], shutdown");
+            println!("Unknown command. Use: start, stop, apply <file>, check, ctrl <pipeline>/<instance>[/*][/node_type] <opcode> [payload_bytes], shutdown");
             true
         }
     }
@@ -249,7 +249,7 @@ fn run_cli_listener(
         Ok(dir) => println!("Working directory is: {}", dir.display()),
         Err(err) => println!("Working directory is unavailable ({})", err),
     }
-    println!("Commands: start, stop, apply <file.toml>, check, ctrl <address> <opcode>, shutdown");
+    println!("Commands: start, stop, apply <file.toml>, check, ctrl <pipeline>/<instance>[/*][/node_type] <opcode>, shutdown");
     println!("=========================================");
 
     if interactive_cli {
