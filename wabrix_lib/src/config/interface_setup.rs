@@ -1036,6 +1036,13 @@ impl InterfaceSetup {
 /// Validate that all interfaces in the configuration exist on the system
 /// Checks both the ifaces array and the xsk mappings
 /// Skips veth interfaces that will be created
+/// Attempts to set the IRQ affinity for an interface, logging a warning on failure.
+fn set_iface_affinity(iface: &str, cores: &[usize]) {
+    if let Err(e) = wabrix_base::system::set_irq_affinity(iface, cores) {
+        warn!("Failed to set IRQ affinity for {} (cores {:?}): {}", iface, cores, e);
+    }
+}
+
 pub fn validate_interfaces_exist(
     ifaces: &[crate::toml_parser::InterfaceConfig],
     xsk_mappings: &[crate::toml_parser::XskMapping],
@@ -1101,14 +1108,37 @@ pub fn validate_interfaces_exist(
 pub fn check_or_configure_interfaces(
     ifaces: &[crate::toml_parser::InterfaceConfig],
     xsk_mappings: &[crate::toml_parser::XskMapping],
+    worker_cores: &[usize],
     b_just_check: bool,
 ) -> Result<Vec<InterfaceSetup>> {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     // First, validate that all interfaces exist
     validate_interfaces_exist(ifaces, xsk_mappings)?;
 
     let mut configured = Vec::new();
+
+    // Map of interface name -> configured poll mode (from XSK mappings).
+    let iface_poll_modes: HashMap<String, String> = {
+        let mut modes: HashMap<String, String> =
+            ifaces.iter().map(|i| (i.name.clone(), "userspace_ring_spin".to_string())).collect();
+        for xsk in xsk_mappings {
+            modes.insert(xsk.iface.clone(), xsk.poll_mode.clone());
+        }
+        modes
+    };
+
+    // Every worker core configured anywhere, so user-space spin interfaces get an
+    // affinity that excludes all busy wabrix worker cores (not just those serving a
+    // particular interface's RX queues).
+    let all_worker_cores: Vec<usize> = {
+        let mut set: HashSet<usize> =
+            ifaces.iter().flat_map(|i| i.serving_worker_cores.iter().copied()).collect();
+        for &core in worker_cores {
+            set.insert(core);
+        }
+        set.into_iter().collect()
+    };
 
     // Build a map of interface name -> max queue count
     let mut iface_max_queues: HashMap<String, u32> = HashMap::new();
@@ -1186,10 +1216,47 @@ pub fn check_or_configure_interfaces(
 
         setup.configure(b_just_check)?;
 
-        // Set IRQ affinity if specified
-        if let Some(irq_core) = iface_cfg.irq_core {
-            if let Err(e) = wabrix_base::system::set_irq_affinity(&iface_cfg.name, irq_core) {
-                warn!("Failed to set IRQ affinity for {}: {}", iface_cfg.name, e);
+        // Determine the target IRQ affinity.
+        //
+        // Priority:
+        //   1. An explicitly-configured `irq_core` always wins.
+        //   2. Otherwise, apply per-poll-mode defaults so that a busy worker core
+        //      is never left to service interrupts for an interface it also serves:
+        //        - napi_busy_poll   -> affinity = all serving worker cores
+        //        - userspace_ring_spin ("user_spin") -> affinity = every online CPU
+        //          EXCEPT any core that runs a wabrix worker.
+        let poll_mode = iface_poll_modes.get(&iface_cfg.name).map(String::as_str)
+            .unwrap_or("userspace_ring_spin");
+
+        match iface_cfg.irq_core {
+            Some(irq_core) => {
+                // Explicitly configured IRQ core takes precedence.
+                set_iface_affinity(&iface_cfg.name, &[irq_core]);
+            }
+            None if poll_mode == "napi_busy_poll" && !iface_cfg.serving_worker_cores.is_empty() => {
+                // napi_busy_poll default: pin IRQs to every core serving this interface.
+                set_iface_affinity(&iface_cfg.name, &iface_cfg.serving_worker_cores);
+            }
+            None if poll_mode == "napi_busy_poll" => {
+                warn!(
+                    "Interface {} is in napi_busy_poll mode with no irq_core and no serving worker cores; leaving IRQ affinity untouched.",
+                    iface_cfg.name
+                );
+            }
+            _ => {
+                // userspace_ring_spin ("user_spin") default: all online CPUs except any worker core.
+                let affinity = wabrix_base::system::online_cpus()
+                    .into_iter()
+                    .filter(|cpu| !all_worker_cores.contains(cpu))
+                    .collect::<Vec<_>>();
+                if affinity.is_empty() {
+                    warn!(
+                        "Interface {}: all online CPUs are worker cores; leaving IRQ affinity untouched.",
+                        iface_cfg.name
+                    );
+                } else {
+                    set_iface_affinity(&iface_cfg.name, &affinity);
+                }
             }
         }
 

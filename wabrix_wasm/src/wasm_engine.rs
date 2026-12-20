@@ -329,6 +329,32 @@ impl WasmEngine {
         self.stop_flag.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Marks this instance's telemetry active flag, so the control plane stops
+    /// broadcasting its counters once the pipeline has fully retired.
+    pub fn set_telemetry_active(&self, active: bool) {
+        if let Some(flag) = &self.telemetry_metrics.active_flag {
+            flag.store(active, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Synchronously push this instance's latest plugin telemetry into the shared
+    /// atomic counters/histograms. Called on pipeline retirement after packet
+    /// processing has fully drained: because a retired runner is no longer scheduled,
+    /// it will never service another force-sync tick, so without this final flush the
+    /// cumulative counters (e.g. `packets_inspected`) would lag by up to one telemetry
+    /// interval and Grafana would under-report the run total.
+    pub fn flush_plugin_telemetry(&mut self) {
+        let out_of_band_stats = self
+            .runtime
+            .bindings
+            .wabrix_plugins_packet_engine()
+            .call_get_telemetry(&mut self.runtime.store)
+            .unwrap_or_default();
+        if !out_of_band_stats.is_empty() {
+            self.store_oob_telemetry(out_of_band_stats);
+        }
+    }
+
     pub(crate) fn reload_spec(&self) -> WasmReloadSpec {
         WasmReloadSpec {
             id: self.id.clone(),
@@ -804,7 +830,7 @@ fn create_plugin_telemetry_metrics(node_id: &NodeId, schema: &TelemetrySchema) -
         counter_names,
         counters_pkts,
         counters_bytes,
-        active_flag: None,
+        active_flag: Some(Arc::new(std::sync::atomic::AtomicBool::new(true))),
         force_sync_flag: Some(Arc::new(AtomicBool::new(false))),
         histograms,
     }

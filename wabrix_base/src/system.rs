@@ -329,7 +329,7 @@ pub fn get_nic_rx_packets_detailed(interface: &str) -> Option<PacketStats> {
     get_nic_packets_detailed(interface, true)
 }
 
-use log::{debug, info, warn};
+use log::{debug, info, trace, warn};
 use std::fs;
 
 pub fn check_irqbalance_status() {
@@ -670,33 +670,22 @@ pub fn check_interface_irq_affinity(iface: &InterfaceCheckConfig, all_worker_cor
     // 1. Configured irq_core check
     match iface.poll_mode.as_str() {
         "napi_busy_poll" => {
-            if let Some(irq_core) = iface.irq_core {
-                if !iface.serving_worker_cores.is_empty()
-                    && !iface.serving_worker_cores.contains(&irq_core)
-                {
-                    warn!(
-                        "⚠️ WARNING: Interface {} is in napi_busy_poll mode: configured irq_core ({}) does not match worker core {:?} serving that interface.",
-                        iface.name, irq_core, iface.serving_worker_cores
-                    );
-                } else if iface.serving_worker_cores.contains(&irq_core) {
-                    info!(
-                        "✓ Interface {} IRQ core {} matches serving worker core.",
-                        iface.name, irq_core
-                    );
+            if !iface.serving_worker_cores.is_empty() {
+                // In napi_busy_poll mode, IRQ affinity should include ALL serving worker cores
+                if let Some(irq_core) = iface.irq_core {
+                    // Check if the configured irq_core is one of the serving cores
+                    if !iface.serving_worker_cores.contains(&irq_core) {
+                        warn!(
+                            "⚠️ WARNING: Interface {} is in napi_busy_poll mode: configured irq_core ({}) does not match any serving worker core {:?}.",
+                            iface.name, irq_core, iface.serving_worker_cores
+                        );
+                    } else {
+                        // Check if all serving cores are in the current IRQ affinity
+                        // This will be validated and corrected in step 2 below
+                    }
                 }
-            } else if !iface.serving_worker_cores.is_empty() {
-                warn!(
-                    "⚠️ WARNING: Interface {} is in napi_busy_poll mode, but irq_core is not configured. It should be set to worker core {:?} serving that interface.",
-                    iface.name, iface.serving_worker_cores
-                );
             } else {
-                warn!(
-                    "⚠️ WARNING: Interface {} is in napi_busy_poll mode, but irq_core is not configured.",
-                    iface.name
-                );
-            }
-
-            if iface.serving_worker_cores.is_empty() {
+                // No RX workers assigned, any irq_core is fine (or none)
                 match iface.irq_core {
                     Some(irq_core) => info!(
                         "✓ Interface {} has no RX worker assigned; serving-core IRQ affinity check skipped (configured IRQ core: {}).",
@@ -733,21 +722,30 @@ pub fn check_interface_irq_affinity(iface: &InterfaceCheckConfig, all_worker_cor
                 let allowed_cpus = parse_cpu_list(affinity.trim());
 
                 if iface.poll_mode == "napi_busy_poll" {
-                    for &serving_core in &iface.serving_worker_cores {
-                        if !configured_irq_core_mismatch && !allowed_cpus.contains(&serving_core) {
-                            warn!(
-                                "⚠️  IRQ MISMATCH: Interface {} (IRQ {}) is in napi_busy_poll mode, but is NOT allowed on serving worker core {} (affinity: {})!",
-                                iface.name, irq_num, serving_core, affinity.trim()
-                            );
-                            if let Some(target_core) = iface.irq_core {
-                                warn!("   (IRQ affinity will be corrected to core {} during interface configuration).", target_core);
-                            } else {
-                                warn!("   Check your 'irqaffinity' or /proc/irq/ settings.");
-                            }
-                            b_warn = true;
+                    // Check if all serving worker cores are in the IRQ affinity
+                    let missing_serving_cores: Vec<usize> = iface
+                        .serving_worker_cores
+                        .iter()
+                        .filter(|&&core| !allowed_cpus.contains(&core))
+                        .cloned()
+                        .collect();
+
+                    if !missing_serving_cores.is_empty() {
+                        warn!(
+                            "⚠️  IRQ MISMATCH: Interface {} (IRQ {}) is in napi_busy_poll mode, but serving worker cores {:?} are NOT allowed (affinity: {})!",
+                            iface.name, irq_num, missing_serving_cores, affinity.trim()
+                        );
+                        if !iface.serving_worker_cores.is_empty() {
+                            // For napi_busy_poll, use bitmask of all serving cores
+                            let cpu_bitmap: usize = iface.serving_worker_cores.iter().fold(0, |acc, &core| acc | (1 << core));
+                            warn!("   (IRQ affinity will be corrected to cores {:?} (bitmap: 0x{:X}) during interface configuration).", iface.serving_worker_cores, cpu_bitmap);
+                        } else {
+                            warn!("   Check your 'irqaffinity' or /proc/irq/ settings.");
                         }
+                        b_warn = true;
                     }
 
+                    // Check for IRQ affinity on non-serving worker cores (conflict)
                     for &worker_core in all_worker_cores {
                         if !iface.serving_worker_cores.is_empty()
                             && !iface.serving_worker_cores.contains(&worker_core)
@@ -757,8 +755,9 @@ pub fn check_interface_irq_affinity(iface: &InterfaceCheckConfig, all_worker_cor
                                 "⚠️  IRQ CONFLICT: Interface {} (IRQ {}) is allowed on worker core {} (which does not serve this interface)!",
                                 iface.name, irq_num, worker_core
                             );
-                            if let Some(target_core) = iface.irq_core {
-                                warn!("   (IRQ affinity will be corrected to core {} during interface configuration).", target_core);
+                            if !iface.serving_worker_cores.is_empty() {
+                                let cpu_bitmap: usize = iface.serving_worker_cores.iter().fold(0, |acc, &core| acc | (1 << core));
+                                warn!("   (IRQ affinity will be corrected to cores {:?} (bitmap: 0x{:X}) during interface configuration).", iface.serving_worker_cores, cpu_bitmap);
                             } else {
                                 warn!("   Check your 'irqaffinity' or /proc/irq/ settings.");
                             }
@@ -773,7 +772,8 @@ pub fn check_interface_irq_affinity(iface: &InterfaceCheckConfig, all_worker_cor
                                 iface.name, irq_num, worker_core
                             );
                             if let Some(target_core) = iface.irq_core {
-                                warn!("   (IRQ affinity will be corrected to core {} during interface configuration).", target_core);
+                                let cpu_bitmap = 1 << target_core;
+                                warn!("   (IRQ affinity will be corrected to core {} (bitmap: 0x{:X}) during interface configuration).", target_core, cpu_bitmap);
                             } else {
                                 warn!("   Check your 'irqaffinity' or /proc/irq/ settings.");
                             }
@@ -856,53 +856,109 @@ pub fn check_smt_irq_affinity(worker_cores: &[usize], irq_assignments: &[(String
     }
 }
 
-/// Set IRQ affinity for a network interface to a specific core
+/// Set IRQ affinity for a network interface to specific core(s)
 ///
 /// # Arguments
 /// * `interface` - Network interface name
-/// * `core` - CPU core number to pin IRQs to
-pub fn set_irq_affinity(interface: &str, core: usize) -> Result<(), std::io::Error> {
+/// * `cores` - CPU core(s) to pin IRQs to. For napi_busy_poll mode, pass all serving worker cores.
+///   A single core or multiple cores can be specified; for multiple cores, a bitmask is used.
+pub fn set_irq_affinity(interface: &str, cores: &[usize]) -> Result<(), std::io::Error> {
     use std::process::Command;
 
-    info!("Setting IRQ affinity for {} to core {}...", interface, core);
+    if cores.is_empty() {
+        warn!("No cores specified for IRQ affinity on interface {}", interface);
+        return Ok(());
+    }
+
+    // `/proc/irq/N/smp_affinity_list` expects a comma-separated list of decimal
+    // CPU numbers (e.g. "3,5"), NOT the hex bitmask that `/proc/irq/N/smp_affinity`
+    // uses. A single core is simply its decimal number.
+    let core_str = cores
+        .iter()
+        .map(|c| c.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    info!("Setting IRQ affinity for {} to core(s) {}", interface, core_str);
 
     let irq_numbers = interface_irq_numbers(interface);
-    let mut irq_count = 0;
+    // Successful IRQs are collected (in ascending order) so the outcome can be
+    // logged as a single compact line instead of one line per IRQ.
+    let mut set_irqs: Vec<u32> = Vec::new();
 
     for irq_num in irq_numbers {
         let affinity_path = format!("/proc/irq/{}/smp_affinity_list", irq_num);
 
-        // Set the affinity using shell command to ensure proper permissions
-        let output = Command::new("sh")
+        // Try to set affinity directly first (works if already running as root)
+        match Command::new("sh")
             .arg("-c")
-            .arg(format!(
-                "echo {} | sudo tee {} > /dev/null",
-                core, affinity_path
-            ))
-            .output()?;
-
-        if output.status.success() {
-            info!(
-                "✓ Set IRQ {} ({}) affinity to core {}",
-                irq_num, interface, core
-            );
-            irq_count += 1;
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            warn!("Failed to set IRQ {} affinity: {}", irq_num, stderr);
+            .arg(format!("echo {} > {}", core_str, affinity_path))
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                trace!("Set IRQ {} ({}) affinity to core(s) {}", irq_num, interface, core_str);
+                set_irqs.push(irq_num);
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                warn!(
+                    "Failed to set IRQ {} affinity directly (path={}). Try running with sudo.",
+                    irq_num, affinity_path
+                );
+                warn!("  Error: {}", stderr.trim());
+            }
+            Err(e) => {
+                warn!(
+                    "Failed to invoke shell for IRQ {} affinity (path={}): {}",
+                    irq_num, affinity_path, e
+                );
+            }
         }
     }
 
-    if irq_count == 0 {
+    if set_irqs.is_empty() {
         warn!("No IRQs found for interface {}", interface);
     } else {
         info!(
-            "✓ Set {} IRQ(s) for {} to core {}",
-            irq_count, interface, core
+            "✓ Set {} IRQ(s) for {} to core(s) {} ({})",
+            set_irqs.len(),
+            interface,
+            core_str,
+            format_irq_ranges(&set_irqs)
         );
     }
 
     Ok(())
+}
+
+/// Renders a sorted list of IRQs as compact, comma-separated ranges.
+///
+/// Contiguous runs collapse to `start-end` (e.g. `229-249`), isolated values
+/// print alone (`300`). Used so an interface's whole affinity set fits on one log line.
+fn format_irq_ranges(irqs: &[u32]) -> String {
+    let mut parts = Vec::new();
+    let mut iter = irqs.iter().copied();
+
+    while let Some(first) = iter.next() {
+        // Extend the current run past any contiguous successors.
+        let mut last = first;
+        for next in iter.by_ref() {
+            if next == last + 1 {
+                last = next;
+            } else {
+                break;
+            }
+        }
+
+        if last == first {
+            parts.push(first.to_string());
+        } else {
+            // SAFETY: `first <= last` by construction (we only extend on `next == last + 1`).
+            parts.push(format!("{}-{}", first, last));
+        }
+    }
+
+    parts.join(", ")
 }
 
 /// Checks if a specific CPU ID is properly isolated via GRUB parameters.
@@ -950,6 +1006,20 @@ fn parse_cpu_list(list: &str) -> Vec<usize> {
         }
     }
     cpus
+}
+
+/// Returns the list of CPU IDs currently online on this host.
+///
+/// Reads `/sys/devices/system/cpu/online` (a comma- and range-separated list,
+/// e.g. `0-3,10-19`) so it reflects CPUs that actually exist at runtime rather
+/// than assuming a dense 0..N range from the config alone. Falls back to an
+/// ascending `0..parallelism` scan if the sysfs file is unavailable.
+pub fn online_cpus() -> Vec<usize> {
+    match std::fs::read_to_string("/sys/devices/system/cpu/online") {
+        Ok(list) => parse_cpu_list(list.trim()),
+        Err(_) => (0..std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
+            .collect(),
+    }
 }
 
 /// Checks if the 'irdma' kernel module is currently unloaded.

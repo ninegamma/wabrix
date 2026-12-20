@@ -459,6 +459,7 @@ fn default_ifaces() -> Vec<InterfaceConfig> {
         checksum_offload: None,
         rx_timestamp: false,
         napi: None,
+        serving_worker_cores: Vec::new(),
     }]
 }
 fn default_umem_configs() -> Vec<UmemConfig> {
@@ -555,6 +556,10 @@ pub struct InterfaceConfig {
     /// Interface-wide Linux NAPI busy-poll settings.
     #[serde(default)]
     pub napi: Option<NapiConfig>,
+    /// Worker cores that serve this interface (for IRQ affinity in napi_busy_poll mode).
+    /// Populated by the TOML parser based on pipeline node configurations.
+    #[serde(skip)]
+    pub serving_worker_cores: Vec<usize>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, TS)]
@@ -643,6 +648,23 @@ fn default_xdp_mode() -> String {
 
 fn default_poll_mode() -> String {
     "userspace_ring_spin".to_string()
+}
+
+/// Records a worker's core in the serving-core set for an interface if it is not
+/// already present.
+fn push_worker_core(
+    config: &WabricksConfig,
+    map: &mut HashMap<String, Vec<usize>>,
+    iface: String,
+    worker_id: usize,
+) {
+    let Some(worker) = config.wabrix.workers.iter().find(|w| w.id == worker_id) else {
+        return;
+    };
+    let entry = map.entry(iface).or_default();
+    if !entry.contains(&worker.core) {
+        entry.push(worker.core);
+    }
 }
 
 fn default_busy_poll_ns() -> u64 {
@@ -1073,6 +1095,10 @@ impl WabricksConfig {
         }
         config.validate()?;
         config.assign_metadata_bindings()?;
+        // Derive and store per-interface serving worker cores so they are available
+        // to interface setup / IRQ affinity logic even when only the raw iface list
+        // (rather than full pipeline analysis) is consulted downstream.
+        config.populate_iface_serving_cores();
         Ok(config)
     }
 
@@ -2294,54 +2320,74 @@ impl WabricksConfig {
         Ok(())
     }
 
-    /// Builds interface check configurations describing poll modes, configured IRQ cores,
-    /// and serving worker cores for pre-flight system checks.
-    pub fn interface_check_configs(&self) -> Vec<wabrix_base::system::InterfaceCheckConfig> {
-        let mut iface_poll_modes: HashMap<String, String> = HashMap::new();
+    /// Map of interface name -> configured XSK poll mode (defaulting to
+    /// `userspace_ring_spin` when an interface has no XSK mapping).
+    fn iface_poll_modes(&self) -> HashMap<String, String> {
+        let mut modes: HashMap<String, String> = self
+            .wabrix
+            .ifaces
+            .iter()
+            .map(|i| (i.name.clone(), default_poll_mode()))
+            .collect();
         for xsk in &self.wabrix.xsk {
-            iface_poll_modes.insert(xsk.iface.clone(), xsk.poll_mode.clone());
+            modes.insert(xsk.iface.clone(), xsk.poll_mode.clone());
         }
+        modes
+    }
 
+    /// Computes, per interface, the set of CPU cores whose workers serve that
+    /// interface's RX queues (the "serving worker cores").
+    ///
+    /// IRQ/NAPI affinity follows the RX ring owner. A TX-only worker may
+    /// legitimately run on another core when RX and TX halves of an AF_XDP socket
+    /// are split, so only `BatchRxNode` pipelines contribute to this map.
+    fn compute_iface_serving_cores(&self) -> HashMap<String, Vec<usize>> {
         let mut iface_serving_cores: HashMap<String, Vec<usize>> = HashMap::new();
         for pipeline in &self.pipelines {
             for node in &pipeline.nodes {
-                // IRQ/NAPI affinity follows the RX ring owner. A TX-only
-                // worker may legitimately run on another core when RX and TX
-                // halves of an AF_XDP socket are split.
                 if node.node_type != "BatchRxNode" {
                     continue;
                 }
-                if let Some(iface) = node.args.get("interface") {
-                    if let Some(queues) = &node.queues {
-                        for (idx, _) in queues.iter().enumerate() {
-                            if idx < pipeline.workers.len() {
-                                let worker_id = pipeline.workers[idx];
-                                if let Some(worker) =
-                                    self.wabrix.workers.iter().find(|w| w.id == worker_id)
-                                {
-                                    let entry =
-                                        iface_serving_cores.entry(iface.clone()).or_default();
-                                    if !entry.contains(&worker.core) {
-                                        entry.push(worker.core);
-                                    }
-                                }
-                            }
+                let Some(iface) = node.args.get("interface") else { continue };
+                if let Some(queues) = &node.queues {
+                    for (idx, _) in queues.iter().enumerate() {
+                        if idx < pipeline.workers.len() {
+                            let worker_id = pipeline.workers[idx];
+                            push_worker_core(
+                                self,
+                                &mut iface_serving_cores,
+                                iface.clone(),
+                                worker_id,
+                            );
                         }
-                    } else {
-                        for &worker_id in &pipeline.workers {
-                            if let Some(worker) =
-                                self.wabrix.workers.iter().find(|w| w.id == worker_id)
-                            {
-                                let entry = iface_serving_cores.entry(iface.clone()).or_default();
-                                if !entry.contains(&worker.core) {
-                                    entry.push(worker.core);
-                                }
-                            }
-                        }
+                    }
+                } else {
+                    for &worker_id in &pipeline.workers {
+                        push_worker_core(self, &mut iface_serving_cores, iface.clone(), worker_id);
                     }
                 }
             }
         }
+        iface_serving_cores
+    }
+
+    /// Populate each `InterfaceConfig.serving_worker_cores` in-place so that the
+    /// derived serving cores are visible to downstream consumers (interface setup,
+    /// IRQ affinity) without requiring a separate clone.
+    pub fn populate_iface_serving_cores(&mut self) {
+        let iface_serving_cores = self.compute_iface_serving_cores();
+        for iface in &mut self.wabrix.ifaces {
+            if let Some(cores) = iface_serving_cores.get(&iface.name) {
+                iface.serving_worker_cores.clone_from(cores);
+            }
+        }
+    }
+
+    /// Builds interface check configurations describing poll modes, configured IRQ cores,
+    /// and serving worker cores for pre-flight system checks.
+    pub fn interface_check_configs(&self) -> Vec<wabrix_base::system::InterfaceCheckConfig> {
+        let iface_poll_modes = self.iface_poll_modes();
+        let iface_serving_cores = self.compute_iface_serving_cores();
 
         self.wabrix
             .ifaces

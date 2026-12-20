@@ -67,14 +67,46 @@ pub fn spawn_metrics_server(mut tm_rx: Receiver<TMLiveStats>) {
         tokio::spawn(async move {
             while let Ok(stats) = tm_rx.recv().await {
                 let tmstats_name = &stats.tmstats_name;
+
+                if !stats.is_active_run {
+                    // A run that has fully stopped should drop off the Prometheus scrape
+                    // entirely: delete its gauge series, but keep the histogram snapshots so
+                    // Grafana continues to show the last distribution.
+                    let _ = inspector_max_delay.remove_label_values(&[tmstats_name.as_str()]);
+                    for label in &stats.counter_names {
+                        // Exception: keep "packets_inspected" alive after a run ends, and
+                        // refresh it below so its final flushed value appears even when the
+                        // pipeline has stopped broadcasting activity.
+                        if label == "packets_inspected" {
+                            continue;
+                        }
+                        let vals = [tmstats_name.as_str(), label.as_str()];
+                        let _ = packets_total.remove_label_values(&vals);
+                        let _ = bytes_total.remove_label_values(&vals);
+                        let _ = pps_live.remove_label_values(&vals);
+                        let _ = bps_live.remove_label_values(&vals);
+                    }
+                }
+
+                // Histogram snapshots are refreshed on every broadcast, active or inactive.
+                // A retired runner flushes its final distribution once before stopping, so
+                // updating here guarantees the last delay histogram is captured after a run
+                // ends instead of lagging one telemetry interval. Empty `stats.histograms`
+                // (e.g. NIC nodes) simply leave existing snapshots untouched.
                 if let Ok(mut snapshots) = receiver_histograms.write() {
                     for histogram in stats.histograms {
                         snapshots.insert((tmstats_name.clone(), histogram.name.clone()), histogram);
                     }
                 }
 
-                // Iterate over named counters and safely update the corresponding data vectors.
+                // Iterate over named counters and safely update the corresponding data
+                // vectors. On an inactive run only "packets_inspected" is refreshed so its
+                // final cumulative value stays visible; every other series was removed above.
                 for (i, data_label) in stats.counter_names.iter().enumerate() {
+                    if !stats.is_active_run && data_label != "packets_inspected" {
+                        continue;
+                    }
+
                     if data_label == "max_delay_us_5s" {
                         if let Some(&val) = stats.counters_pkts.get(i) {
                             inspector_max_delay

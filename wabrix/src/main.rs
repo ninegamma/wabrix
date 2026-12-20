@@ -491,6 +491,7 @@ async fn main() -> anyhow::Result<()> {
                     wabrix_lib::config::interface_setup::check_or_configure_interfaces(
                         &current_config.wabrix.ifaces,
                         &current_config.wabrix.xsk,
+                        &worker_cores,
                         false,
                     )
                     .context("Failed to configure network interfaces")?;
@@ -672,7 +673,7 @@ async fn main() -> anyhow::Result<()> {
                     match handle.await {
                         Ok(Ok(worker_stats)) => {
                             for stats in worker_stats {
-                                stats.print_stats(idx);
+                                stats.print_stats();
                             }
                         }
                         Ok(Err(e)) => error!("Worker {} stopped with error: {}", idx, e),

@@ -1017,7 +1017,10 @@ impl PipelineRunner {
     pub fn request_stop(&mut self) {
         if !self.requested_stop {
             self.requested_stop = true;
-            log::info!(
+            // Trace: only the actual retirement (and its statistics summary) is
+            // reported at INFO. The trigger source is already visible from whatever
+            // dispatched this request, so don't add a duplicate INFO line.
+            log::trace!(
                 "Worker {} pipeline '{}' (instance {}) received stop request",
                 self.worker_id,
                 self.name,
@@ -1447,6 +1450,8 @@ impl PipelineRunner {
             .collect();
 
         PipelineStats {
+            worker_id: self.worker_id,
+            instance_index: self.instance_index,
             pipeline_name: self.name.clone(),
             tsc_frequency: self.tsc_freq,
             packets_processed: self.packets_processed,
@@ -1499,6 +1504,10 @@ impl PipelineRunner {
 /// Statistics for a pipeline runner
 #[derive(Debug, Clone)]
 pub struct PipelineStats {
+    /// Worker this pipeline instance ran on.
+    pub worker_id: usize,
+    /// Position of this instance within its owning pipeline's `workers` list.
+    pub instance_index: u32,
     pub pipeline_name: String,
     pub tsc_frequency: u64,
     pub packets_processed: u64,
@@ -1511,10 +1520,12 @@ pub struct PipelineStats {
 }
 
 impl PipelineStats {
-    pub fn print_stats(&self, worker_idx: usize) {
+    pub fn print_stats(&self) {
+        // `worker_id`/`instance_index` are captured from the runner by stats(), so
+        // multi-instance pipelines on one worker remain distinguishable.
         info!(
-            "Worker {} pipeline '{}' stopped:",
-            worker_idx, self.pipeline_name
+            "Worker {} pipeline '{}' (instance {}) stopped:",
+            self.worker_id, self.pipeline_name, self.instance_index
         );
         info!(
             "  {} packets, {} runs ({} idle, {} timer-only)",
@@ -1624,6 +1635,225 @@ fn cpu_seconds(cycles: u64, tsc_frequency: u64) -> String {
     (cycles as f64 / tsc_frequency as f64).separate_with_precision(3)
 }
 
+/// One pipeline's collected stop statistics, awaiting all sibling instances.
+#[derive(Debug)]
+struct PipelineAccumulator {
+    /// Number of runner instances that share this pipeline name and must report
+    /// before a summary is emitted (computed at build time).
+    expected: usize,
+    /// Stats reported by each instance as its own queue went idle/stopped.
+    collected: Vec<PipelineStats>,
+    /// Set once the aggregated summary has been logged, so it prints exactly once.
+    logged: bool,
+}
+
+impl PipelineAccumulator {
+    fn new(expected: usize) -> Self {
+        Self {
+            expected,
+            collected: Vec::with_capacity(expected),
+            logged: false,
+        }
+    }
+
+    fn push(&mut self, stats: PipelineStats) {
+        if self.collected.len() < self.expected {
+            self.collected.push(stats);
+        }
+    }
+
+    /// True once every expected instance has reported.
+    fn complete(&self) -> bool {
+        self.collected.len() >= self.expected
+    }
+}
+
+/// Aggregates `PipelineStats` across all instances sharing one pipeline name and
+/// emits a single, non-concurrent summary log once they have all retired.
+///
+/// Shared via Arc across worker threads; each instance reports into its named
+/// accumulator from the retirement path. Whichever thread observes completion is
+/// responsible for logging (guarded by `logged`), so no two workers interleave logs.
+#[derive(Default, Clone)]
+pub struct PipelineStopAggregator {
+    inner: std::sync::Arc<std::sync::Mutex<HashMap<String, PipelineAccumulator>>>,
+}
+
+impl PipelineStopAggregator {
+    /// Registers a pipeline and how many instances must report before aggregation.
+    pub fn register(&self, pipeline_name: String, expected: usize) {
+        let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A rebuild may re-register; reset to the new expectation.
+        if expected > 0 {
+            inner.insert(pipeline_name, PipelineAccumulator::new(expected));
+        }
+    }
+
+    /// Reports one instance's stats and, when all instances have reported, logs a
+    /// single aggregated summary plus each individual block. Returns true when this
+    /// call emitted the log (so callers can avoid double-reporting elsewhere).
+    pub fn report(&self, pipeline_name: &str, stats: PipelineStats) -> bool {
+        let should_log = {
+            let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            match inner.get_mut(pipeline_name) {
+                Some(acc) => {
+                    acc.push(stats);
+                    if acc.complete() && !acc.logged {
+                        acc.logged = true;
+                        let snapshot: Vec<PipelineStats> =
+                            std::mem::take(&mut acc.collected).into_iter().collect();
+                        drop(inner); // release the lock before logging
+                        log_pipeline_aggregate_summary(pipeline_name, &snapshot);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => {
+                    // No aggregator registered for this name (e.g. a pipeline that was not
+                    // pre-counted): fall back to an immediate single-instance summary.
+                    drop(inner);
+                    stats.print_stats();
+                    true
+                }
+            }
+        };
+        should_log
+    }
+}
+
+/// Prints one aggregated summary across all instances of `pipeline_name`, followed by
+/// each instance's own statistics block. Grouping per-node stats by node id, sums the
+/// counters/cycles so the whole pipeline is summarized once without interleaving.
+fn log_pipeline_aggregate_summary(pipeline_name: &str, snapshots: &[PipelineStats]) {
+    use std::collections::HashMap as NodeMap;
+
+    let mut total = PipelineAccumulatorTotals::default();
+    // node_id.index -> merged per-node stats (grouped across instances).
+    let mut nodes_by_index: NodeMap<u32, MergedNode> = NodeMap::new();
+
+    for s in snapshots {
+        total.packets_processed += s.packets_processed;
+        total.runs_with_work += s.runs_with_work;
+        total.runs_idle += s.runs_idle;
+        total.timer_only_runs += s.timer_only_runs;
+        total.load_cycles += s.load_cycles;
+        total.idle_cycles += s.idle_cycles;
+
+        for node in &s.node_stats {
+            let entry = nodes_by_index
+                .entry(node.node_id.index)
+                .or_insert_with(|| MergedNode::from_node(node));
+            // Sum across instances; the first instance supplies name/type fields.
+            entry.packets_processed += node.packets_processed;
+            #[cfg(feature = "profiling")]
+            {
+                entry.profiling_cycles += node.profiling_cycles;
+                entry.rx_loaded_cycles =
+                    merge_sum(entry.rx_loaded_cycles, node.rx_loaded_cycles);
+                entry.rx_empty_cycles = merge_sum(entry.rx_empty_cycles, node.rx_empty_cycles);
+            }
+        }
+    }
+
+    info!(
+        "Pipeline '{}' stopped (aggregated across {} instance(s)):",
+        pipeline_name,
+        snapshots.len()
+    );
+    info!(
+        "  {} packets, {} runs ({} idle, {} timer-only)",
+        total.packets_processed.separated_string(),
+        total.runs_with_work.separated_string(),
+        total.runs_idle.separated_string(),
+        total.timer_only_runs.separated_string()
+    );
+    info!(
+        "  {} CPU seconds load, {} CPU seconds idle",
+        cpu_seconds(total.load_cycles, snapshots[0].tsc_frequency),
+        cpu_seconds(total.idle_cycles, snapshots[0].tsc_frequency)
+    );
+
+    // Per-node aggregated lines (grouped by node id across instances).
+    let mut merged: Vec<(u32, MergedNode)> = nodes_by_index.into_iter().collect();
+    merged.sort_unstable_by_key(|(index, _)| *index);
+    for (_index, node) in &merged {
+        #[cfg(feature = "profiling")]
+        {
+            if let Some(cpp) = node.profiling_cycles.checked_div(node.packets_processed) {
+                info!(
+                    "    Node {:20}: {} cycles/packet ({} total CPU seconds, {} packets)",
+                    node.node_id,
+                    cpp.separated_string(),
+                    cpu_seconds(node.profiling_cycles, snapshots[0].tsc_frequency),
+                    node.packets_processed.separated_string()
+                );
+            } else {
+                info!("    Node {:20}: 0 packets processed", node.node_id);
+            }
+        }
+        #[cfg(not(feature = "profiling"))]
+        {
+            info!(
+                "    Node {:20}: {} packets processed",
+                node.node_id,
+                node.packets_processed.separated_string()
+            );
+        }
+    }
+
+    // Individual per-instance blocks follow the aggregate.
+    for s in snapshots {
+        s.print_stats();
+    }
+}
+
+#[derive(Default)]
+struct PipelineAccumulatorTotals {
+    packets_processed: u64,
+    runs_with_work: u64,
+    runs_idle: u64,
+    timer_only_runs: u64,
+    load_cycles: u64,
+    idle_cycles: u64,
+}
+
+/// A per-node stats row merged across all instances that ran the same node id.
+struct MergedNode {
+    node_id: NodeId,
+    packets_processed: u64,
+    #[cfg(feature = "profiling")]
+    profiling_cycles: u64,
+    #[cfg(feature = "profiling")]
+    rx_loaded_cycles: Option<u64>,
+    #[cfg(feature = "profiling")]
+    rx_empty_cycles: Option<u64>,
+}
+
+impl MergedNode {
+    fn from_node(node: &NodeStats) -> Self {
+        Self {
+            node_id: node.node_id.clone(),
+            packets_processed: 0,
+            #[cfg(feature = "profiling")]
+            profiling_cycles: 0,
+            #[cfg(feature = "profiling")]
+            rx_loaded_cycles: None,
+            #[cfg(feature = "profiling")]
+            rx_empty_cycles: None,
+        }
+    }
+}
+
+#[cfg(feature = "profiling")]
+fn merge_sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    Some(match (a, b) {
+        (Some(x), Some(y)) => x.saturating_add(y),
+        (Some(x), None) | (None, Some(x)) => x,
+        (None, None) => 0,
+    })
+}
+
 /// Spawn multiple pipeline runners for a worker
 ///
 /// When a worker has multiple pipelines assigned, this spawns them all
@@ -1641,6 +1871,9 @@ pub struct WorkerPipelineSpawnConfig {
     pub is_one_shot: bool,
     pub control_rx: Option<Receiver<Arc<ControlEvent>>>,
     pub control_senders: Vec<crossbeam_channel::Sender<Arc<ControlEvent>>>,
+    /// Aggregates stop statistics across all instances of each pipeline; shared
+    /// among every worker so a single non-concurrent summary is emitted.
+    pub pipeline_stop_aggregator: PipelineStopAggregator,
     /// Shared Wasm background workers started before packet workers.
     #[cfg(feature = "wasm")]
     pub wasm_reload_service: WasmReloadService,
@@ -1660,6 +1893,7 @@ pub fn spawn_worker_pipelines(
         is_one_shot,
         mut control_rx,
         control_senders,
+        pipeline_stop_aggregator,
         #[cfg(feature = "wasm")]
         wasm_reload_service,
     } = config;
@@ -1836,13 +2070,28 @@ pub fn spawn_worker_pipelines(
                 // exactly once, then skip scheduling it thereafter.
                 if runners[i].stop_requested() {
                     let stats = runners[i].stats();
-                    info!(
-                        "Worker {} pipeline '{}' (instance {}) stopping on request.",
-                        worker_id,
-                        stats.pipeline_name,
-                        runners[i].instance_index()
-                    );
-                    stats.print_stats(worker_id);
+                    // Report into the shared per-pipeline aggregator. When all instances of
+                    // this logical pipeline have retired, one aggregated summary plus each
+                    // individual block is logged exactly once (non-concurrently).
+                    let name = stats.pipeline_name.clone();
+                    if !pipeline_stop_aggregator.report(&name, stats) {
+                        // The aggregator will emit the combined log later; nothing else to do.
+                    }
+
+                    // This pipeline instance has fully stopped: flush the final plugin
+                    // counters into telemetry first (a retired runner is never scheduled
+                    // again, so it will not service another force-sync tick), then deactivate
+                    // its Wasm telemetry so the control plane stops broadcasting stale
+                    // counters (e.g. max-delay) after the run ends.
+                    #[cfg(feature = "wasm")]
+                    for node in &mut runners[i].nodes {
+                        let any_mut = &mut **node as &mut dyn std::any::Any;
+                        if let Some(engine) = any_mut.downcast_mut::<WasmEngine>() {
+                            engine.flush_plugin_telemetry();
+                            engine.set_telemetry_active(false);
+                        }
+                    }
+
                     retired[i] = true;
                     continue;
                 }
@@ -1967,4 +2216,75 @@ pub fn spawn_worker_pipelines(
         info!("Worker {}: Shutdown complete", worker_id);
         Ok(stats)
     })
+}
+
+
+#[cfg(test)]
+mod stop_aggregator_tests {
+    use super::*;
+
+    fn stats(worker_id: usize, instance_index: u32, packets: u64) -> PipelineStats {
+        // Single-node fixture; build the vec directly to satisfy clippy.
+        let node_stats = vec![NodeStats {
+            node_id: NodeId::new(0, "rx".to_string()),
+            packets_processed: packets,
+            burst_duration_cycles: None,
+            burst_duration: None,
+            #[cfg(feature = "profiling")]
+            profiling_cycles: packets * 100,
+            #[cfg(feature = "profiling")]
+            rx_loaded_cycles: Some(packets),
+            #[cfg(feature = "profiling")]
+            rx_empty_cycles: Some(0),
+            #[cfg(feature = "profiling")]
+            rx_replenish_avg_cycles: None,
+            #[cfg(feature = "profiling")]
+            rx_replenish_total_cycles: None,
+            #[cfg(feature = "profiling")]
+            rx_replenish_calls: None,
+        }];
+        PipelineStats {
+            worker_id,
+            instance_index,
+            pipeline_name: "pipe_a".to_string(),
+            tsc_frequency: 3_000_000_000,
+            packets_processed: packets,
+            runs_with_work: packets / 64 + 1,
+            runs_idle: 0,
+            timer_only_runs: 0,
+            load_cycles: packets * 10,
+            idle_cycles: 5,
+            node_stats,
+        }
+    }
+
+    #[test]
+    fn aggregation_logs_exactly_once_when_all_instances_report() {
+        let agg = PipelineStopAggregator::default();
+        // Two instances share this pipeline name.
+        agg.register("pipe_a".to_string(), 2);
+
+        // First instance: not complete, returns false (no log yet).
+        assert!(!agg.report("pipe_a", stats(0, 0, 100)));
+        // Second instance completes the set -> logs and returns true.
+        assert!(agg.report("pipe_a", stats(1, 1, 50)));
+
+        // A third report after completion does nothing (already logged).
+        assert!(!agg.report("pipe_a", stats(0, 2, 10)));
+    }
+
+    #[test]
+    fn unregistered_pipeline_falls_back_to_immediate_log() {
+        let agg = PipelineStopAggregator::default();
+        // No registration: report falls back to immediate per-instance print.
+        assert!(agg.report("unregistered", stats(0, 3, 7)));
+    }
+
+    #[test]
+    fn register_with_zero_or_one_expected_is_inert() {
+        let agg = PipelineStopAggregator::default();
+        // Single instance -> report should complete on first call (returns true).
+        agg.register("solo".to_string(), 1);
+        assert!(agg.report("solo", stats(0, 4, 9)));
+    }
 }

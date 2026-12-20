@@ -129,6 +129,17 @@ impl TryFrom<NodeInstanceId> for u16 {
     }
 }
 
+// Make the logs look beautiful and fully qualified
+impl Display for NodeInstanceId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> std::fmt::Result {
+        let output = format!(
+            "w{}/{}/{} [{}]",
+            self.worker_id, self.pipeline, self.node_name, self.node_type
+        );
+        f.pad(&output)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::NodeInstanceId;
@@ -190,16 +201,5 @@ mod tests {
         assert!(id.matches_pattern("pipeline_a/0"));
         // A bare pipeline name without an index is not a valid address.
         assert!(!id.matches_pattern("pipeline_a"));
-    }
-}
-
-// Make the logs look beautiful and fully qualified
-impl Display for NodeInstanceId {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> std::fmt::Result {
-        let output = format!(
-            "w{}/{}/{} [{}]",
-            self.worker_id, self.pipeline, self.node_name, self.node_type
-        );
-        f.pad(&output)
     }
 }

@@ -240,6 +240,8 @@ pub struct FrameRegistry {
     pub umem_configs: Vec<Option<Arc<RuntimeUmemConfig>>>,
     /// Indexed by umem_id (0..MAX_UMEM). Runtime physical memory mappings.
     pub active_umems: Vec<Option<Arc<Umem>>>,
+    /// Error counter for throttled logging
+    error_count: std::sync::atomic::AtomicUsize,
 }
 
 impl FrameRegistry {
@@ -306,6 +308,7 @@ impl FrameRegistry {
             bus,
             umem_configs,
             active_umems: vec![None; MAX_UMEM],
+            error_count: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -367,6 +370,17 @@ impl FrameRegistry {
         }
     }
 
+    /// Logs an error message with throttling: prints first 10 errors, then every 1000th.
+    /// Returns the current error count (after incrementing).
+    #[inline]
+    fn log_error_throttled(&self, msg: &str) -> usize {
+        let count = self.error_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if count <= 10 || count.is_multiple_of(1000) {
+            log::error!("[Error #{}] {}", count, msg);
+        }
+        count
+    }
+
     #[inline(always)]
     fn process_return_token(&mut self, queued_token: FrameToken) {
         let frame_token = queued_token.without_command();
@@ -381,19 +395,17 @@ impl FrameRegistry {
         let umem_id = frame_token.umem_id() as usize;
         let Some(partition_data) = self.registry_map.get_mut(umem_id).and_then(Option::as_mut)
         else {
-            log::error!(
+            self.log_error_throttled(&format!(
                 "Worker {}: retain for unassigned UMEM group {}",
-                self.worker_id,
-                umem_id
-            );
+                self.worker_id, umem_id
+            ));
             return;
         };
         let Some(refcount_idx) = partition_data.refcount_index(frame_token.frame_index()) else {
-            log::error!(
+            self.log_error_throttled(&format!(
                 "Worker {}: retain for frame {:?} outside its partition",
-                self.worker_id,
-                frame_token
-            );
+                self.worker_id, frame_token
+            ));
             return;
         };
         // SAFETY: refcount_index verifies the frame belongs to this partition.
@@ -410,12 +422,10 @@ impl FrameRegistry {
         // 2. Direct Vec index — O(1) with no hash computation
         if let Some(partition_data) = self.registry_map.get_mut(umem_id).and_then(Option::as_mut) {
             let Some(idx) = partition_data.refcount_index(frame_token.frame_index()) else {
-                log::error!(
+                self.log_error_throttled(&format!(
                     "Worker {}: frame local_idx={} is outside UMEM {} partition",
-                    self.worker_id,
-                    frame_token.frame_index(),
-                    umem_id
-                );
+                    self.worker_id, frame_token.frame_index(), umem_id
+                ));
                 return;
             };
 
@@ -425,13 +435,10 @@ impl FrameRegistry {
                 let refcount = partition_data.refcounts.get_unchecked_mut(idx);
 
                 if *refcount == 0 {
-                    log::error!(
+                    self.log_error_throttled(&format!(
                         "🔥 CRITICAL: Prevented Double-Free of frame local_idx={} in UMEM {} on worker {} (return_queue_depth={})!",
-                        frame_token.frame_index(),
-                        umem_id,
-                        self.worker_id,
-                        self.return_queue.len()
-                    );
+                        frame_token.frame_index(), umem_id, self.worker_id, self.return_queue.len()
+                    ));
                     return;
                 }
 
@@ -441,11 +448,10 @@ impl FrameRegistry {
                 }
             }
         } else {
-            log::error!(
+            self.log_error_throttled(&format!(
                 "Worker {}: partition data not found for UMEM group {}!",
-                self.worker_id,
-                umem_id
-            );
+                self.worker_id, umem_id
+            ));
         }
     }
 
@@ -485,11 +491,10 @@ impl FrameRegistry {
 
             to_take
         } else {
-            log::error!(
+            self.log_error_throttled(&format!(
                 "Worker {} tried to alloc from unassigned UMEM {}",
-                self.worker_id,
-                umem_id
-            );
+                self.worker_id, umem_id
+            ));
             0
         }
     }
@@ -522,11 +527,10 @@ impl FrameRegistry {
 
             frame_tokens
         } else {
-            log::error!(
+            self.log_error_throttled(&format!(
                 "Worker {} tried to alloc from unassigned UMEM {}",
-                self.worker_id,
-                umem_id
-            );
+                self.worker_id, umem_id
+            ));
             Vec::new()
         }
     }
@@ -577,11 +581,10 @@ impl FrameRegistry {
             let umem_config = if let Some(config) = self.umem_configs[umem_id].as_ref() {
                 config.clone()
             } else {
-                log::error!(
+                self.log_error_throttled(&format!(
                     "Worker {} tried to allocate PDUs from unknown UMEM {}",
-                    self.worker_id,
-                    umem_id
-                );
+                    self.worker_id, umem_id
+                ));
                 return Vec::new();
             };
 
@@ -593,11 +596,10 @@ impl FrameRegistry {
             let active_umem = match self.active_umems[umem_id].as_ref() {
                 Some(handle) => handle,
                 None => {
-                    log::error!(
+                    self.log_error_throttled(&format!(
                         "Worker {} lacks physical memory mapping for UMEM {}",
-                        self.worker_id,
-                        umem_id
-                    );
+                        self.worker_id, umem_id
+                    ));
                     return Vec::new();
                 }
             };
@@ -641,22 +643,20 @@ impl FrameRegistry {
             let umem_config = if let Some(config) = self.umem_configs[umem_id].as_ref() {
                 config
             } else {
-                log::error!(
+                self.log_error_throttled(&format!(
                     "Worker {} tried to allocate PDUs from unknown UMEM {}",
-                    self.worker_id,
-                    umem_id
-                );
+                    self.worker_id, umem_id
+                ));
                 return 0;
             };
 
             let active_umem = match self.active_umems[umem_id].as_ref() {
                 Some(handle) => handle,
                 None => {
-                    log::error!(
+                    self.log_error_throttled(&format!(
                         "Worker {} lacks physical memory mapping for UMEM {}",
-                        self.worker_id,
-                        umem_id
-                    );
+                        self.worker_id, umem_id
+                    ));
                     return 0;
                 }
             };

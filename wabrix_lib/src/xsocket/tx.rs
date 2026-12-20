@@ -302,7 +302,7 @@ impl BatchTx for XSocketTx {
         #[cfg(feature = "profiling")]
         let tx_start_cycles = read_tsc();
 
-        if batch.len() == 0 {
+        if batch.is_empty() {
             #[cfg(feature = "profiling")]
             {
                 self.profile.empty_calls += 1;

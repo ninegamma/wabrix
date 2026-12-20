@@ -160,6 +160,7 @@ impl WabrixSystem {
                     is_one_shot,
                     control_rx: worker_control_rx,
                     control_senders: worker_control_senders,
+                    pipeline_stop_aggregator: self.shared_state.pipeline_stop_aggregator.clone(),
                     #[cfg(feature = "wasm")]
                     wasm_reload_service: wasm_reload_service.clone(),
                 },

@@ -485,6 +485,24 @@ impl SystemBuilder {
             wabrix_system.worker_runners[worker_id] = Some((core_id, worker.turbo, runners));
         }
 
+        // Count how many runner instances share each pipeline name across all workers
+        // so the stop aggregator knows when every sibling has reported.
+        {
+            use std::collections::HashMap as NameCount;
+            let mut counts: NameCount<String, usize> = NameCount::new();
+            for entry in wabrix_system.worker_runners.iter().flatten() {
+                for runner in &entry.2 {
+                    *counts.entry(runner.name().to_string()).or_insert(0) += 1;
+                }
+            }
+            let aggregator = &wabrix_system.shared_state.pipeline_stop_aggregator;
+            for (name, expected) in counts {
+                if expected > 1 {
+                    aggregator.register(name.clone(), expected);
+                }
+            }
+        }
+
         wabrix_system.control_rx = ctrl_rx;
         wabrix_system.control_senders = control_senders;
 

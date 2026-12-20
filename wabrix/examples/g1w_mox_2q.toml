@@ -7,15 +7,13 @@ schema_version = 1
 [wabrix.ifaces."enp2s0f0np0"]
 rxd = 8192
 txd = 2048
-irq_core = 2
 [wabrix.ifaces."enp2s0f0np0".napi]
-flush_timeout_ns = 60000
-defer_irqs = 256
+flush_timeout_ns = 100000
+defer_irqs = 512
 
 [wabrix.ifaces."enp2s0f1np1"]
 rxd = 8192
 txd = 8192
-irq_core = 3
 rx_timestamp = false
 [wabrix.ifaces."enp2s0f1np1".napi]
 flush_timeout_ns = 100000
@@ -35,7 +33,7 @@ frame_count = 524288
 fq_size = 65536
 cq_size = 32768
 head_room = 128
-partitions = 1
+partitions = 2
 
 # Optional XSK fields:
 # poll_mode = "napi_busy_poll" enables kernel/NAPI busy polling;
@@ -55,14 +53,14 @@ xdp_mode = "auto"
 poll_mode = "napi_busy_poll"
 tx_service = "poll"
 tx_inflight_limit = 228
-napi_poll_timeout_ns = 2_050
+napi_poll_timeout_ns = 500
 busy_poll_ns = 2_000
 busy_poll_budget = 512
 
 [[wabrix.xsk]]
 
 iface = "enp2s0f1np1"
-queues = [0]
+queues = [0, 1]
 umem = 1
 rxq_size = 4096
 txq_size = 2048
@@ -86,6 +84,11 @@ count = 1
 [wabrix.workers."1"]
 core = 3
 [wabrix.workers."1".partitions."1"]
+count = 1
+
+[wabrix.workers."3"]
+core = 5
+[wabrix.workers."3".partitions."1"]
 count = 1
 
 [pipelines."generator_pipe"]
@@ -112,13 +115,13 @@ dst_mac = "10:70:fd:0a:71:41"
 src_ip = "10.10.10.222"
 
 [pipelines."generator_pipe".nodes."generator_engine".hot_node_data]
-generation_limit = "100M"
-generation_rate = "9000K"
+generation_limit = "200M"
+generation_rate = "9500K"
 
 # batch_size_variance is an absolute +/- frame count; batch_size + variance must fit MAX_BATCH_SIZE.
 [pipelines."generator_pipe".nodes."generator_engine".args]
 umem = 0
-batch_size = 196
+batch_size = 197
 batch_size_variance = 0
 [pipelines."generator_pipe".nodes."generator_engine".hot_args]
 wasm_file_path = "$HOME/wabrix_prj/wabrix_plugins/target/wasm32-wasip2/release/generator_engine.wasm"
@@ -139,7 +142,7 @@ routes = []
 # ===================================================================
 # PIPELINE: inspector
 # ===================================================================
-workers = [1]
+workers = [1, 3]
 poll_frequency = 1000
 [pipelines."inspector_pipe".desired_state]
 mode = "running"
@@ -147,7 +150,7 @@ mode = "running"
 [pipelines."inspector_pipe".nodes."rx_f1np1"]
 type = "BatchRxNode"
 routes = ["rx_parser"]
-queues = [0]
+queues = [0, 1]
 [pipelines."inspector_pipe".nodes."rx_f1np1".args]
 interface = "enp2s0f1np1"
 batch_size = 512
@@ -167,6 +170,7 @@ mode = "running"
 src_ip = "10.10.10.31"
 src_mac = "44:49:88:06:63:39"
 dst_mac = "44:49:88:06:63:38"
+autostop_us = 5000
 [pipelines."inspector_pipe".nodes."inspector".args]
 umem = 1
 rx_timestamp = "cache_preferred"
@@ -178,7 +182,7 @@ sequence_check = false
 [pipelines."inspector_pipe".nodes."tx_f1np1"]
 type = "BatchTxNode"
 routes = []
-queues = [0]
+queues = [0, 1]
 [pipelines."inspector_pipe".nodes."tx_f1np1".args]
 sink_type = "xsk"
 interface = "enp2s0f1np1"

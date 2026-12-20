@@ -141,11 +141,17 @@ pub struct HotPipelineConfig {
 pub struct SharedSystemState {
     // Key: pipeline.name
     pub pipelines: HashMap<String, Arc<ArcSwap<HotPipelineConfig>>>,
+    /// Aggregates stop statistics across all instances of each pipeline so that a
+    /// single non-concurrent summary is logged when the whole logical pipeline retires.
+    pub pipeline_stop_aggregator: crate::pipeline::PipelineStopAggregator,
 }
 
 impl SharedSystemState {
     /// Creates a new SharedSystemState from an initialized HashMap of pipeline RCUs
     pub fn new(pipelines: HashMap<String, Arc<ArcSwap<HotPipelineConfig>>>) -> Arc<Self> {
-        Arc::new(Self { pipelines })
+        Arc::new(Self {
+            pipelines,
+            pipeline_stop_aggregator: crate::pipeline::PipelineStopAggregator::default(),
+        })
     }
 }
