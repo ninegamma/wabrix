@@ -1,4 +1,5 @@
-use crate::config::hot_config::{NodeDynamicState, SharedSystemState};
+use crate::config::hot_config::{HotPipelineConfig, NodeDynamicState};
+use arc_swap::ArcSwap;
 use crossbeam_utils::CachePadded;
 use log::{info, warn};
 use macaddr::MacAddr6;
@@ -36,6 +37,26 @@ bindgen!({
     world: "generator-plugin", // Tells bindgen to generate the generator code
 });
 
+/// Computes the minimum number of TSC cycles between generator batches.
+///
+/// `pps_limit == 0` is rejected at every configuration ingress. If a zero value
+/// still reaches the hot path, return `u64::MAX` so the generator stalls instead
+/// of panicking on division by zero.
+#[inline]
+pub(crate) fn compute_min_interbatch_gap(
+    tsc_frequency: u64,
+    pps_limit: u64,
+    batch_size: u32,
+) -> u64 {
+    const PATCH_CYCLES: u64 = 2000;
+    match tsc_frequency.checked_div(pps_limit) {
+        Some(cycles_per_packet) => cycles_per_packet
+            .saturating_mul(batch_size as u64)
+            .saturating_sub(PATCH_CYCLES),
+        None => u64::MAX,
+    }
+}
+
 /// A packet generator node that creates packets
 /// This is a source node that generates synthetic traffic.
 pub struct GeneratorNode {
@@ -47,6 +68,10 @@ pub struct GeneratorNode {
     worker_id: usize,
     /// Number of packets to generate per batch
     batch_size: u32,
+    /// Last pps_limit observed from the hot config. Tracked so the interbatch
+    /// gap is recomputed only when pps_limit or batch_size actually changes,
+    /// avoiding a division on every batch (including idle spins).
+    pps_limit: u64,
     /// minimum interbatch gap in tsc cycles
     min_interbatch_gap: u64,
     lastbatch_timestamp: u64,
@@ -79,8 +104,12 @@ pub struct GeneratorNode {
     // new fields for GUI controlled generator
     state: GenState,
     packets_generated_this_run: u64,
-    shared_state: Arc<SharedSystemState>,
-    pipeline_name: String,
+    /// Pipeline RCU handle resolved once at construction. Keeping it here avoids
+    /// a HashMap<String, _> lookup (SipHash on a heap String) on every process call.
+    hot_pipeline_config: Arc<ArcSwap<HotPipelineConfig>>,
+    /// Position in `HotPipelineConfig::fast_nodes`, fixed for this node instance.
+    /// Storing it avoids the name_to_index HashMap lookup on the hot path.
+    fast_node_index: usize,
     // telemetry atomics shared with TelemetryRegistry
     tm_total: Arc<CachePadded<AtomicU64>>,
     tm_this_run: Arc<CachePadded<AtomicU64>>,
@@ -117,13 +146,14 @@ impl GeneratorNode {
         umem_group_id: usize,
         worker_id: usize,
         batch_size: u32,
+        pps_limit: u64,
         min_interbatch_gap: u64,  // minimum interbatch_gap in tsc cycles
         packets_to_generate: u64, // 0: no limit
         src_mac: MacAddr6,
         dst_ip: Ipv4Addr,
         dst_mac: MacAddr6,
-        shared_state: Arc<SharedSystemState>,
-        pipeline_name: String,
+        hot_pipeline_config: Arc<ArcSwap<HotPipelineConfig>>,
+        fast_node_index: usize,
         autostart: bool,
         tm_total: Arc<CachePadded<AtomicU64>>,
         tm_this_run: Arc<CachePadded<AtomicU64>>,
@@ -187,6 +217,7 @@ impl GeneratorNode {
             start_delay: 0,
             start_time: 0,
             batch_size,
+            pps_limit,
             packets_to_generate,
             total_generated: 0,
             finished: false,
@@ -208,8 +239,8 @@ impl GeneratorNode {
                 GenState::Idle
             },
             packets_generated_this_run: 0,
-            shared_state,
-            pipeline_name,
+            hot_pipeline_config,
+            fast_node_index,
             tm_total,
             tm_this_run,
             tm_avg_cycles,
@@ -361,73 +392,83 @@ impl Node for GeneratorNode {
         // =========================================================
         // 1. DYNAMIC HOT-CONFIG (GUI CONTROL)
         // =========================================================
-        let b_dst_changed = false;
-        if let Some(rcu) = self.shared_state.pipelines.get(&self.pipeline_name) {
-            let hot_config = rcu.load();
-            if let Some(idx) = hot_config.name_to_index.get(&self.id.id) {
-                let dynamic_state = &hot_config.fast_nodes[*idx].dynamic_state;
-                // Match cleanly on our specific node state
-                if let NodeDynamicState::Generator {
-                    state,
-                    pps_limit,
-                    packet_limit,
-                    batch_size,
-                    dst_ip,
-                    dst_mac,
-                } = dynamic_state
-                {
+        let mut b_dst_changed = false;
+        // The pipeline RCU handle and fast_nodes index are resolved once at
+        // construction, so the hot path skips both HashMap lookups (SipHash over
+        // heap Strings) on every batch, including idle spins.
+        let hot_config = self.hot_pipeline_config.load();
+        if let Some(node_data) = hot_config.fast_nodes.get(self.fast_node_index) {
+            let dynamic_state = &node_data.dynamic_state;
+            // Match cleanly on our specific node state
+            if let NodeDynamicState::Generator {
+                state,
+                pps_limit,
+                packet_limit,
+                batch_size,
+                dst_ip,
+                dst_mac,
+            } = dynamic_state
+            {
+                let batch_size_changed = self.batch_size != *batch_size;
+                if batch_size_changed {
                     self.batch_size = *batch_size;
-                    let b_dst_changed = self.dst_ip != *dst_ip || self.dst_mac != *dst_mac;
-                    if b_dst_changed {
-                        self.dst_ip = *dst_ip;
-                        self.dst_mac = *dst_mac;
-                    }
-                    // Instantly apply hot updates!
-                    if self.state != *state {
-                        log::info!(
-                            "Generator {} state changed to {:?}, pps_limit: {}, packet_limit: {}",
-                            self.id,
-                            state,
-                            pps_limit,
-                            packet_limit
-                        );
-                        if *state == GenState::Generating && self.state == GenState::Idle {
-                            self.packets_generated_this_run = 0;
-                            self.tm_this_run.store(0, Ordering::Relaxed);
-                            self.tm_pps.store(0, Ordering::Relaxed);
-                            self.tm_is_running.store(true, Ordering::Relaxed);
-                            self.finished = false;
-
-                            // Reset burst timers for accurate PPS on subsequent runs
-                            self.first_burst_timestamp = 0;
-                            self.first_burst_instant = None;
-                            self.last_burst_timestamp = 0;
-                            self.last_burst_instant = None;
-                            self.lastbatch_timestamp = 0;
-
-                            log::info!("PacketGenNode {}: GUI triggered START!", self.id);
-                        }
-                        // RESET LATCH: Any time we receive 'stop', reset back to Idle
-                        else if *state == GenState::Idle && self.state != GenState::Idle {
-                            log::info!(
-                                "PacketGenNode {}: GUI triggered STOP! Reset to Idle.",
-                                self.id
-                            );
-                            self.tm_is_running.store(false, Ordering::Relaxed);
-                            self.finished = false;
-                        }
-                        self.state = state.clone();
-                    }
-
-                    // If the user changed the PPS in the GUI, recalculate the gap
-                    let new_gap = (self.platform_data.tsc_frequency / *pps_limit
-                        * self.batch_size as u64)
-                        .saturating_sub(2000);
-                    if new_gap != self.min_interbatch_gap {
-                        self.min_interbatch_gap = new_gap;
-                    }
-                    self.packets_to_generate = *packet_limit;
                 }
+                b_dst_changed = self.dst_ip != *dst_ip || self.dst_mac != *dst_mac;
+                if b_dst_changed {
+                    self.dst_ip = *dst_ip;
+                    self.dst_mac = *dst_mac;
+                }
+                // Instantly apply hot updates!
+                if self.state != *state {
+                    log::info!(
+                        "Generator {} state changed to {:?}, pps_limit: {}, packet_limit: {}",
+                        self.id,
+                        state,
+                        pps_limit,
+                        packet_limit
+                    );
+                    if *state == GenState::Generating && self.state == GenState::Idle {
+                        self.packets_generated_this_run = 0;
+                        self.tm_this_run.store(0, Ordering::Relaxed);
+                        self.tm_pps.store(0, Ordering::Relaxed);
+                        self.tm_is_running.store(true, Ordering::Relaxed);
+                        self.finished = false;
+
+                        // Reset burst timers for accurate PPS on subsequent runs
+                        self.first_burst_timestamp = 0;
+                        self.first_burst_instant = None;
+                        self.last_burst_timestamp = 0;
+                        self.last_burst_instant = None;
+                        self.lastbatch_timestamp = 0;
+
+                        log::info!("PacketGenNode {}: GUI triggered START!", self.id);
+                    }
+                    // RESET LATCH: Any time we receive 'stop', reset back to Idle
+                    else if *state == GenState::Idle && self.state != GenState::Idle {
+                        log::info!(
+                            "PacketGenNode {}: GUI triggered STOP! Reset to Idle.",
+                            self.id
+                        );
+                        self.tm_is_running.store(false, Ordering::Relaxed);
+                        self.finished = false;
+                    }
+                    self.state = state.clone();
+                }
+
+                // Recalculate the gap only when its inputs changed; otherwise keep
+                // the cached value and avoid a division on every idle/active batch.
+                let pps_limit_changed = self.pps_limit != *pps_limit;
+                if pps_limit_changed {
+                    self.pps_limit = *pps_limit;
+                }
+                if pps_limit_changed || batch_size_changed {
+                    self.min_interbatch_gap = compute_min_interbatch_gap(
+                        self.platform_data.tsc_frequency,
+                        *pps_limit,
+                        self.batch_size,
+                    );
+                }
+                self.packets_to_generate = *packet_limit;
             }
         }
 

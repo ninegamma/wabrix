@@ -475,11 +475,17 @@ impl XSocket {
             rx_batch_top_up_wait_ticks,
             receive_calls: 0,
             fd,
+            #[cfg(feature = "profiling")]
             prof_reclaim_replenish_cycles: 0,
+            #[cfg(feature = "profiling")]
             prof_replenish_cycles: 0,
+            #[cfg(feature = "profiling")]
             prof_replenish_calls: 0,
+            #[cfg(feature = "profiling")]
             prof_consume_cycles: 0,
+            #[cfg(feature = "profiling")]
             prof_wakeup_cycles: 0,
+            #[cfg(feature = "profiling")]
             prof_rx_batch_top_up_ticks: 0,
             #[cfg(feature = "profiling")]
             rx_batch_top_up_calls: 0,
@@ -493,12 +499,19 @@ impl XSocket {
             rx_batch_top_up_packets_added: 0,
             #[cfg(feature = "profiling")]
             rx_batch_top_up_total_ticks: 0,
+            #[cfg(feature = "profiling")]
             prof_pdu_batch_cycles: 0,
+            #[cfg(feature = "profiling")]
             prof_empty_spin_cycles: 0,
+            #[cfg(feature = "profiling")]
             prof_total_packets: 0,
+            #[cfg(feature = "profiling")]
             prof_max_replenish_cycles: 0,
+            #[cfg(feature = "profiling")]
             prof_monster_spikes: 0,
+            #[cfg(feature = "profiling")]
             prof_burst_start: 0,
+            #[cfg(feature = "profiling")]
             prof_started: false,
         };
 

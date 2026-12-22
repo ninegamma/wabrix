@@ -158,12 +158,10 @@ impl Node for BatchRxNode {
         #[cfg(feature = "profiling")]
         let start_cycles = unsafe { _rdtsc() };
 
-        // 1. Ensure the batch is empty to maximize burst capacity.
-        // The Scheduler provides a reused batch container, so we must reset it.
-        // Note: internal Pdu pointers were already dropped/returned by the previous run's clean-up.
-        batch.clear();
+        // The runner owns clearing the reused working batch before invoking a
+        // source node; avoid clearing it a second time here.
 
-        // 2. Pull from hardware/socket
+        // Pull from hardware/socket
         let result = match self.rx_source.receive_into_batch(
             batch,
             self.batch_size,

@@ -1281,11 +1281,12 @@ impl WabricksConfig {
         let total_pps = parse_suffixed_number(pps).unwrap_or(u64::MAX);
         let total_packets = parse_suffixed_number(no_packets).unwrap_or(0);
 
-        // Calculate per-worker values for PPS
+        // Calculate per-worker values for PPS. Keep at least 1 pps so a rounded
+        // small value (e.g. "0.5") or fewer pps than workers never emits pps="0".
         let pps_per_worker = if total_pps == u64::MAX {
             u64::MAX
         } else {
-            total_pps / num_workers as u64
+            (total_pps / num_workers as u64).max(1)
         };
 
         // Calculate batch distribution

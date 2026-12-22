@@ -55,8 +55,11 @@ impl NodeDynamicState {
                 }
                 if let Some(pps_str) = updates.get("pps") {
                     match parse_suffixed_number(pps_str) {
-                        Ok(v) => {
+                        Ok(v) if v > 0 => {
                             *pps_limit = v;
+                        }
+                        Ok(_) => {
+                            log::warn!("hot_args pps must be > 0");
                         }
                         Err(e) => {
                             log::warn!("hot_args pps parse error: {}", e);

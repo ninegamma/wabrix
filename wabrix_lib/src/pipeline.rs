@@ -10,7 +10,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::config::hot_config::{HotNodeData, HotPipelineConfig, NodeDynamicState};
-use crate::generator_node::{GenState, GeneratorNode};
+use crate::generator_node::{compute_min_interbatch_gap, GenState, GeneratorNode};
 pub(crate) use crate::{BatchRx, BatchTx};
 use crossbeam_channel::Receiver;
 use separator::Separatable;
@@ -301,7 +301,7 @@ impl PipelineFactory {
                         })?;
                     // e.g. args = { pps = "1M" }
                     let pps: u64 =
-                        if let Some(pps_str) = node_instance.node_config.hot_args.get("pps") {
+                        if let Some(pps_str) = node_instance.node_config.effective_arg("pps") {
                             parse_suffixed_number(pps_str).map_err(|e| {
                                 format!(
                                     "PacketGenerator {}: invalid pps: {}",
@@ -311,6 +311,12 @@ impl PipelineFactory {
                         } else {
                             1_000
                         };
+                    if pps == 0 {
+                        return Err(format!(
+                            "PacketGenerator {}: pps must be greater than 0",
+                            node_instance.node_config.id
+                        ));
+                    }
 
                     // Get packets per iteration (default to 256)
                     let batch_size = node_instance
@@ -478,10 +484,11 @@ impl PipelineFactory {
                         },
                     };
 
-                    const PATCH_CYCLES: u64 = 2000;
-                    let min_interbatch_gap = (platform_data.tsc_frequency / pps as u64
-                        * batch_size as u64)
-                        .saturating_sub(PATCH_CYCLES);
+                    let min_interbatch_gap = compute_min_interbatch_gap(
+                        platform_data.tsc_frequency,
+                        pps,
+                        batch_size as u32,
+                    );
                     debug!(
                         "PacketGenerator {}: pps={}, batch_size={}, packets_to_generate={}, min_interbatch_gap={}, src_mac={}, dst_ip={}, dst_mac={}",
                         node_instance.node_config.id, pps, batch_size, packets_to_generate, min_interbatch_gap, src_mac, dst_ip, dst_mac
@@ -549,13 +556,14 @@ impl PipelineFactory {
                         umem_group_id,
                         worker_id,
                         batch_size as u32,
+                        pps,
                         min_interbatch_gap,
                         packets_to_generate,
                         src_mac,
                         dst_ip,
                         dst_mac,
-                        shared_state.clone(),
-                        pipeline_instance.name.clone(),
+                        pipeline_rcu.clone(),
+                        index,
                         autostart,
                         tm_total,
                         tm_this_run,
@@ -912,6 +920,9 @@ pub struct PipelineRunner {
     /// Cache the indices of nodes that need control events
     #[allow(dead_code)]
     control_indices: Vec<usize>,
+    /// Cache the indices of WasmEngine nodes whose guest stop flags are polled.
+    #[cfg(feature = "wasm")]
+    wasm_stop_check_indices: Vec<usize>,
     /// Owns Wasm reload staging and retirement; polled only at timer/control boundaries.
     #[cfg(feature = "wasm")]
     wasm_reload_controller: WasmReloadController,
@@ -973,6 +984,19 @@ impl PipelineRunner {
             .map(|(index, _)| index)
             .collect();
 
+        // Pre-calculate which nodes are WasmEngines so timer ticks avoid scanning
+        // and downcasting every node in the pipeline.
+        #[cfg(feature = "wasm")]
+        let wasm_stop_check_indices: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| {
+                let node_ref = &**node as &dyn std::any::Any;
+                node_ref.is::<WasmEngine>()
+            })
+            .map(|(index, _)| index)
+            .collect();
+
         // Every node in one runner shares the same pipeline and instance index;
         // derive it from the first identity so callers need not pass it explicitly.
         let instance_index = node_identities
@@ -1003,6 +1027,8 @@ impl PipelineRunner {
             last_timer_poll: 0,
             timer_indices,
             control_indices,
+            #[cfg(feature = "wasm")]
+            wasm_stop_check_indices,
             #[cfg(feature = "wasm")]
             wasm_reload_controller: WasmReloadController::default(),
             timer_poll_frequency: 0,
@@ -1129,37 +1155,46 @@ impl PipelineRunner {
         let rdtsc = || unsafe { std::arch::x86_64::_rdtsc() };
         let iteration_start = rdtsc();
 
-        let mut hot = self.pipeline_rcu.load_full();
-
-        // Lifecycle Check: Fast-path early return using `if let`
-        if let Some(PipelineLifecycle::Paused) = hot.lifecycle_state.as_ref() {
-            if let Some(delay_ms) = hot.startup_delay_ms {
-                match hot.delayed_start_at {
-                    None => {
-                        let mut scheduled = (*hot).clone();
-                        scheduled.delayed_start_at =
-                            Some(Instant::now() + Duration::from_millis(delay_ms));
-                        self.pipeline_rcu.store(Arc::new(scheduled));
-                    }
-                    Some(deadline) if Instant::now() >= deadline => {
-                        let mut running = (*hot).clone();
-                        running.lifecycle_state =
-                            Some(PipelineLifecycle::Running { delay_ms: None });
-                        running.startup_delay_ms = None;
-                        running.delayed_start_at = None;
-                        self.pipeline_rcu.store(Arc::new(running));
-                        hot = self.pipeline_rcu.load_full();
-                    }
-                    Some(_) => {}
-                }
-            }
+        // Lifecycle Check: use a non-owning ArcSwap guard instead of load_full().
+        // The hot config changes only on control-plane writes, so cloning the Arc
+        // (atomic RMW + later decrement) on every tight-loop iteration is wasted.
+        let paused = {
+            let hot = self.pipeline_rcu.load();
             if matches!(
                 hot.lifecycle_state.as_ref(),
                 Some(PipelineLifecycle::Paused)
             ) {
-                self.idle_cycles += rdtsc() - iteration_start;
-                return (0, 0, false);
+                if let Some(delay_ms) = hot.startup_delay_ms {
+                    match hot.delayed_start_at {
+                        None => {
+                            let mut scheduled = (**hot).clone();
+                            scheduled.delayed_start_at =
+                                Some(Instant::now() + Duration::from_millis(delay_ms));
+                            self.pipeline_rcu.store(Arc::new(scheduled));
+                            true
+                        }
+                        Some(deadline) if Instant::now() >= deadline => {
+                            let mut running = (**hot).clone();
+                            running.lifecycle_state =
+                                Some(PipelineLifecycle::Running { delay_ms: None });
+                            running.startup_delay_ms = None;
+                            running.delayed_start_at = None;
+                            self.pipeline_rcu.store(Arc::new(running));
+                            false
+                        }
+                        Some(_) => true,
+                    }
+                } else {
+                    true
+                }
+            } else {
+                false
             }
+        };
+
+        if paused {
+            self.idle_cycles += rdtsc() - iteration_start;
+            return (0, 0, false);
         }
 
         let mut total_packets = 0;
@@ -1196,15 +1231,16 @@ impl PipelineRunner {
             self.next_source_pos = 0;
         }
 
-        let poll_frequency = hot.poll_frequency.max(1);
-        if poll_frequency != self.timer_poll_frequency {
-            self.timer_poll_frequency = poll_frequency;
-            self.timer_poll_interval_cycles = self.tsc_freq / poll_frequency;
-        }
-
         // Safely check elapsed time, preventing potential underflow
         let now = rdtsc();
         if now.saturating_sub(self.last_timer_poll) > self.timer_poll_interval_cycles {
+            // poll_frequency changes only on control-plane writes; sample it at
+            // timer boundaries instead of clamping and comparing every iteration.
+            let poll_frequency = self.pipeline_rcu.load().poll_frequency.max(1);
+            if poll_frequency != self.timer_poll_frequency {
+                self.timer_poll_frequency = poll_frequency;
+                self.timer_poll_interval_cycles = self.tsc_freq / poll_frequency;
+            }
             self.last_timer_poll = now;
 
             // =========================================================
@@ -1216,12 +1252,13 @@ impl PipelineRunner {
             }
 
             // A WASM guest may request its own pipeline to stop via the
-            // engine-control interface. Poll every WasmEngine node's shared flag and
-            // fold it into the same retirement + stats-logging path as a StopPipeline.
+            // engine-control interface. Poll the precomputed WasmEngine indices'
+            // shared flags and fold them into the same retirement + stats-logging
+            // path as a StopPipeline.
             #[cfg(feature = "wasm")]
             {
-                for node in &self.nodes {
-                    let any_ref = &**node as &dyn std::any::Any;
+                for &idx in &self.wasm_stop_check_indices {
+                    let any_ref = &*self.nodes[idx] as &dyn std::any::Any;
                     if let Some(engine) = any_ref.downcast_ref::<WasmEngine>() {
                         if engine.guest_stop_requested() && !self.requested_stop {
                             self.request_stop();
@@ -2046,9 +2083,10 @@ pub fn spawn_worker_pipelines(
                 }
             }
 
-            // 2. Process frame returns from the bus (Keep this!)
-            frame_registry.process_returns();
-
+            // 2. Frame returns are drained by BatchRxNode's throttled/low-free
+            // reclaim and by the greedy-drain path below. Do not drain the
+            // cross-thread return queue unconditionally on every idle spin.
+            //
             // 3. Adaptive Execution of pipelines
             if let Some(rx) = &mut control_rx {
                 while let Ok(event) = rx.try_recv() {

@@ -231,17 +231,13 @@ impl Batch {
         self.packets.as_mut_ptr() as *mut u8
     }
 
-    /// Clear the batch without dropping the PDUs manually
+    /// Clear the batch by bulk-releasing PDUs back to UMEM.
     #[inline]
     pub fn clear(&mut self) {
-        // IMPORTANT: We must Drop the active PDUs before resetting count!
-        // Pdu::drop handles the return to UMEM.
-        for i in 0..self.count {
-            unsafe {
-                ptr::drop_in_place(self.packets[i].as_mut_ptr());
-            }
-        }
-        self.count = 0;
+        // Delegate to the optimized bulk path: one TLS registry lookup per batch
+        // instead of a per-PDU drop_in_place -> Pdu::drop -> release_local chain,
+        // and no bounds-checked indexing of `self.packets` per element.
+        self.bulk_drop();
     }
 
     /// Takes the Pdu out of the slot and shifts remaining elements left.

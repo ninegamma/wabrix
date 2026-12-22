@@ -255,11 +255,17 @@ pub struct XSocketRx {
     pub(super) receive_calls: u64,
     pub(super) fd: RawFd, // file descriptor of the AF_XDP socket
     // Profiling fields
+    #[cfg(feature = "profiling")]
     pub prof_reclaim_replenish_cycles: u64,
+    #[cfg(feature = "profiling")]
     pub prof_replenish_cycles: u64,
+    #[cfg(feature = "profiling")]
     pub prof_replenish_calls: u64,
+    #[cfg(feature = "profiling")]
     pub prof_consume_cycles: u64,
+    #[cfg(feature = "profiling")]
     pub prof_wakeup_cycles: u64,
+    #[cfg(feature = "profiling")]
     pub prof_rx_batch_top_up_ticks: u64,
     #[cfg(feature = "profiling")]
     pub(super) rx_batch_top_up_calls: u64,
@@ -273,12 +279,19 @@ pub struct XSocketRx {
     pub(super) rx_batch_top_up_packets_added: u64,
     #[cfg(feature = "profiling")]
     pub(super) rx_batch_top_up_total_ticks: u64,
+    #[cfg(feature = "profiling")]
     pub prof_pdu_batch_cycles: u64,
+    #[cfg(feature = "profiling")]
     pub prof_empty_spin_cycles: u64,
+    #[cfg(feature = "profiling")]
     pub prof_total_packets: u64,
+    #[cfg(feature = "profiling")]
     pub prof_max_replenish_cycles: u64,
+    #[cfg(feature = "profiling")]
     pub prof_monster_spikes: u64,
+    #[cfg(feature = "profiling")]
     pub prof_burst_start: u64,
+    #[cfg(feature = "profiling")]
     pub prof_started: bool,
 }
 
@@ -687,7 +700,9 @@ impl BatchRx for XSocketRx {
         // ⏱️ START STAGE 1: Reclaim & Replenish
 
         #[cfg(feature = "profiling")]
-        let t0 = read_tsc();
+        let profiled_at_entry = self.prof_started;
+        #[cfg(feature = "profiling")]
+        let t0 = if self.prof_started { read_tsc() } else { 0 };
 
         // 1. Process returns from TX side (via SystemBus)
         // This reclaims frames that TX completed
@@ -752,8 +767,8 @@ impl BatchRx for XSocketRx {
 
         #[cfg(feature = "profiling")]
         {
-            let t1 = read_tsc();
             if self.prof_started {
+                let t1 = read_tsc();
                 self.prof_reclaim_replenish_cycles += t1 - t0;
             }
             // ⏱️ END STAGE 1
@@ -770,7 +785,7 @@ impl BatchRx for XSocketRx {
 
         // ⏱️ START STAGE 2: Lockless Consume
         #[cfg(feature = "profiling")]
-        let t1 = read_tsc();
+        let t1 = if self.prof_started { read_tsc() } else { 0 };
 
         // USING PRE-ALLOCATED STRUCT BUFFER
         // We slice into the buffer we already own. Zero memory allocation, zero memset overhead!
@@ -783,7 +798,7 @@ impl BatchRx for XSocketRx {
         };
 
         #[cfg(feature = "profiling")]
-        let t2 = read_tsc();
+        let t2 = if self.prof_started { read_tsc() } else { 0 };
 
         #[cfg(feature = "profiling")]
         {
@@ -928,7 +943,7 @@ impl BatchRx for XSocketRx {
         // End the wakeup stage before any optional short-batch waiting so stage
         // timings remain additive in the periodic RX cycle breakdown.
         #[cfg(feature = "profiling")]
-        let t3 = read_tsc();
+        let t3 = if self.prof_started { read_tsc() } else { 0 };
         #[cfg(feature = "profiling")]
         if self.prof_started {
             self.prof_wakeup_cycles += t3 - t2;
@@ -1205,7 +1220,7 @@ impl BatchRx for XSocketRx {
 
         // ⏱️ START STAGE 4: PDU Batching
         #[cfg(feature = "profiling")]
-        let t3_for_stage4 = read_tsc();
+        let t3_for_stage4 = if self.prof_started { read_tsc() } else { 0 };
 
         // 6. Process the received packets
         // Read the shared fallback timestamp only when a cache field uses it,
@@ -1244,8 +1259,8 @@ impl BatchRx for XSocketRx {
 
         #[cfg(feature = "profiling")]
         {
-            let t4 = read_tsc();
             if self.prof_started {
+                let t4 = read_tsc();
                 self.prof_pdu_batch_cycles += t4 - t3_for_stage4;
             }
             // ⏱️ END STAGE 4
@@ -1315,22 +1330,24 @@ impl BatchRx for XSocketRx {
 
         #[cfg(feature = "profiling")]
         {
-            // Time reclaim through packet-to-PDU batching; exclude the accounting update itself.
-            let call_cycles = read_tsc() - t0;
-            // Path index bits: NAPI poll, local spin, then fill-ring replenish attempt.
-            let path = (usize::from(used_napi_poll) << 2)
-                | (usize::from(used_local_spin) << 1)
-                | usize::from(fill_replenish_attempted);
-            // One worker-local update captures batching and path costs without locks,
-            // allocation, or logging in the packet loop.
-            if let Some(profile) = self
-                .rx_successful_call_profiles
-                .get_mut(rcvd * RX_CALL_PATH_COUNT + path)
-            {
-                profile.calls += 1;
-                profile.packets += rcvd as u64;
-                profile.total_tsc_ticks += call_cycles;
-                profile.frames_replenished += frames_replenished as u64;
+            if self.prof_started && profiled_at_entry {
+                // Time reclaim through packet-to-PDU batching; exclude the accounting update itself.
+                let call_cycles = read_tsc() - t0;
+                // Path index bits: NAPI poll, local spin, then fill-ring replenish attempt.
+                let path = (usize::from(used_napi_poll) << 2)
+                    | (usize::from(used_local_spin) << 1)
+                    | usize::from(fill_replenish_attempted);
+                // One worker-local update captures batching and path costs without locks,
+                // allocation, or logging in the packet loop.
+                if let Some(profile) = self
+                    .rx_successful_call_profiles
+                    .get_mut(rcvd * RX_CALL_PATH_COUNT + path)
+                {
+                    profile.calls += 1;
+                    profile.packets += rcvd as u64;
+                    profile.total_tsc_ticks += call_cycles;
+                    profile.frames_replenished += frames_replenished as u64;
+                }
             }
         }
 
