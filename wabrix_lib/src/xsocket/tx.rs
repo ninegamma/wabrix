@@ -1,5 +1,7 @@
 use super::XdpSocketConfig;
 use crate::toml_parser::TxService;
+#[cfg(feature = "profiling")]
+use crate::rdtsc;
 use crate::{Batch, BatchTx};
 use core::mem::MaybeUninit;
 use rustix::event::{poll, PollFd, PollFlags};
@@ -169,7 +171,7 @@ impl TxQueueProfile {
 
     #[inline(always)]
     fn record_submission(&mut self, start_cycles: u64, offered: usize, submitted: usize) {
-        self.tx_submit_cycles += read_tsc().saturating_sub(start_cycles);
+        self.tx_submit_cycles += rdtsc().saturating_sub(start_cycles);
         self.input_packets += offered as u64;
         self.submitted_packets += submitted as u64;
         self.unsubmitted_packets += offered.saturating_sub(submitted) as u64;
@@ -254,13 +256,6 @@ impl TxQueueProfile {
 
 #[cfg(feature = "profiling")]
 #[inline(always)]
-fn read_tsc() -> u64 {
-    // SAFETY: The dataplane targets x86_64 CPUs with the TSC instruction available.
-    unsafe { core::arch::x86_64::_rdtsc() }
-}
-
-#[cfg(feature = "profiling")]
-#[inline(always)]
 fn free_slot_bucket(free_slots: usize) -> usize {
     match free_slots {
         0 => 0,
@@ -300,7 +295,7 @@ impl BatchTx for XSocketTx {
             self.profile.record_call();
         }
         #[cfg(feature = "profiling")]
-        let tx_start_cycles = read_tsc();
+        let tx_start_cycles = rdtsc();
 
         if batch.is_empty() {
             #[cfg(feature = "profiling")]
@@ -340,7 +335,7 @@ impl XSocketTx {
         // this original value rather than re-reading a mutated batch.
         let batch_len = batch.len();
         #[cfg(feature = "profiling")]
-        let tx_start_cycles = read_tsc();
+        let tx_start_cycles = rdtsc();
         #[cfg(not(feature = "profiling"))]
         let _tx_start_cycles: u64 = 0;
         // Snapshot the in-flight counters once and reuse them for admission
@@ -492,7 +487,7 @@ impl XSocketTx {
         // this original value rather than re-reading a mutated batch.
         let batch_len = batch.len();
         #[cfg(feature = "profiling")]
-        let tx_start_cycles = read_tsc();
+        let tx_start_cycles = rdtsc();
         #[cfg(not(feature = "profiling"))]
         let _tx_start_cycles: u64 = 0;
         let mut tx_guard = self.tx_queue.lock();
@@ -817,7 +812,7 @@ impl XSocketTx {
         #[cfg(feature = "profiling")]
         self.profile.record_completion_drain_start();
         #[cfg(feature = "profiling")]
-        let cq_start_cycles = read_tsc();
+        let cq_start_cycles = rdtsc();
         let consumed = {
             let mut cq = self.comp_queue.lock();
             // SAFETY: The guard serializes access to the shared CQ and the
@@ -833,7 +828,7 @@ impl XSocketTx {
             {
                 self.profile.record_completion_drain_result(0);
                 self.profile
-                    .record_completion_drain_cycles(read_tsc().saturating_sub(cq_start_cycles));
+                    .record_completion_drain_cycles(rdtsc().saturating_sub(cq_start_cycles));
             }
             return 0;
         }
@@ -892,7 +887,7 @@ impl XSocketTx {
         self.flush_foreign_completions();
         #[cfg(feature = "profiling")]
         self.profile
-            .record_completion_drain_cycles(read_tsc().saturating_sub(cq_start_cycles));
+            .record_completion_drain_cycles(rdtsc().saturating_sub(cq_start_cycles));
         consumed
     }
 
@@ -1126,7 +1121,7 @@ mod tests {
         with_test_batch(|bus, batch| {
             assert_eq!(finish_tx_submission(batch, 4, Ok(())).unwrap(), 4);
             assert!(batch.is_empty());
-            batch.bulk_drop();
+            batch.clear();
             assert!(bus.bus_senders[0].is_empty());
         });
     }
@@ -1140,7 +1135,7 @@ mod tests {
             assert_eq!(batch[1].frame_index(), 3);
             assert!(bus.bus_senders[0].is_empty());
 
-            batch.bulk_drop();
+            batch.clear();
             assert_eq!(
                 bus.bus_senders[0].pop(),
                 Some(FrameReturnItem::Single(FrameToken::new(0, 2)))
@@ -1194,7 +1189,7 @@ mod tests {
         with_test_batch(|bus, batch| {
             assert_eq!(finish_tx_submission(batch, 0, Ok(())).unwrap(), 0);
             assert_eq!(batch.len(), 4);
-            batch.bulk_drop();
+            batch.clear();
             for i in 0..4 {
                 assert_eq!(
                     bus.bus_senders[0].pop(),

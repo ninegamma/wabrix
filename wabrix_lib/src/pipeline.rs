@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::hot_config::{HotNodeData, HotPipelineConfig, NodeDynamicState};
 use crate::generator_node::{compute_min_interbatch_gap, GenState, GeneratorNode};
+use crate::rdtsc;
 pub(crate) use crate::{BatchRx, BatchTx};
 use crossbeam_channel::Receiver;
 use separator::Separatable;
@@ -864,6 +865,21 @@ impl PipelineFactory {
     }
 }
 
+/// Node kind cached at construction so runtime stats and lifecycle checks avoid
+/// repeatedly downcasting every node trait object.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeKind {
+    Other,
+    Generator,
+    BatchRx,
+}
+
+/// Cached identity and kind for one pipeline node.
+struct NodeMetadata {
+    node_id: Arc<NodeId>,
+    kind: NodeKind,
+}
+
 /// PipelineRunner executes a pipeline DAG
 ///
 /// This is the core execution engine that:
@@ -917,9 +933,14 @@ pub struct PipelineRunner {
     full_batch_count: usize,
     /// Cache the indices of nodes that need timers
     timer_indices: Vec<usize>,
-    /// Cache the indices of nodes that need control events
-    #[allow(dead_code)]
-    control_indices: Vec<usize>,
+    /// Cached per-node metadata used by `stats()` and lifecycle checks.
+    node_metadata: Vec<NodeMetadata>,
+    /// Cache generator indices so one-shot shutdown avoids scanning/downcasting
+    /// every node on each worker loop iteration.
+    generator_indices: Vec<usize>,
+    /// Cache BatchRx indices for updating profiling data from their RX sources.
+    #[cfg(feature = "profiling")]
+    rx_indices: Vec<usize>,
     /// Cache the indices of WasmEngine nodes whose guest stop flags are polled.
     #[cfg(feature = "wasm")]
     wasm_stop_check_indices: Vec<usize>,
@@ -976,11 +997,38 @@ impl PipelineRunner {
             .map(|(index, _)| index)
             .collect();
 
-        // Pre-calculate which nodes want timers during setup
-        let control_indices: Vec<usize> = nodes
+        // Cache node kinds and identities once so `stats()` and lifecycle checks
+        // do not repeatedly downcast trait objects or clone NodeId strings.
+        let node_metadata: Vec<NodeMetadata> = nodes
+            .iter()
+            .map(|node| {
+                let node_ref = &**node as &dyn std::any::Any;
+                let kind = if node_ref.is::<GeneratorNode>() {
+                    NodeKind::Generator
+                } else if node_ref.is::<crate::nodes::BatchRxNode>() {
+                    NodeKind::BatchRx
+                } else {
+                    NodeKind::Other
+                };
+                NodeMetadata {
+                    node_id: Arc::new(node.id().clone()),
+                    kind,
+                }
+            })
+            .collect();
+
+        let generator_indices: Vec<usize> = node_metadata
             .iter()
             .enumerate()
-            .filter(|(_, node)| node.requires_control_events())
+            .filter(|(_, metadata)| metadata.kind == NodeKind::Generator)
+            .map(|(index, _)| index)
+            .collect();
+
+        #[cfg(feature = "profiling")]
+        let rx_indices: Vec<usize> = node_metadata
+            .iter()
+            .enumerate()
+            .filter(|(_, metadata)| metadata.kind == NodeKind::BatchRx)
             .map(|(index, _)| index)
             .collect();
 
@@ -1026,7 +1074,10 @@ impl PipelineRunner {
             full_batch_count,
             last_timer_poll: 0,
             timer_indices,
-            control_indices,
+            node_metadata,
+            generator_indices,
+            #[cfg(feature = "profiling")]
+            rx_indices,
             #[cfg(feature = "wasm")]
             wasm_stop_check_indices,
             #[cfg(feature = "wasm")]
@@ -1151,8 +1202,6 @@ impl PipelineRunner {
     ///
     /// Returns (packets_processed, status_code, timer_or_retry_work_done).
     pub fn run_iteration(&mut self) -> (u32, i32, bool) {
-        // Isolate unsafe hardware intrinsic into a zero-cost local closure
-        let rdtsc = || unsafe { std::arch::x86_64::_rdtsc() };
         let iteration_start = rdtsc();
 
         // Lifecycle Check: use a non-owning ArcSwap guard instead of load_full().
@@ -1419,22 +1468,25 @@ impl PipelineRunner {
 
         // Update profiling data from sources before collecting stats
         #[cfg(feature = "profiling")]
-        for node in &mut self.nodes {
-            let node_any = &mut **node as &mut dyn Any;
+        for &idx in &self.rx_indices {
+            let node_any = &mut *self.nodes[idx] as &mut dyn Any;
             if let Some(rx_node) = node_any.downcast_mut::<crate::nodes::BatchRxNode>() {
                 rx_node.update_profiling_from_source();
             }
         }
 
-        // Collect per-node statistics
+        // Collect per-node statistics using cached node metadata.
         let node_stats: Vec<NodeStats> = self
             .nodes
             .iter()
-            .map(|node| {
-                // Check if this is a PacketGenNode to get burst duration
+            .zip(&self.node_metadata)
+            .map(|(node, metadata)| {
                 let node_ref = &**node as &dyn Any;
                 let (burst_duration_cycles, burst_duration) =
-                    if let Some(gen_node) = node_ref.downcast_ref::<GeneratorNode>() {
+                    if metadata.kind == NodeKind::Generator {
+                        let gen_node = node_ref
+                            .downcast_ref::<GeneratorNode>()
+                            .expect("cached GeneratorNode metadata mismatch");
                         (
                             Some(gen_node.get_burst_duration_cycles()),
                             gen_node.get_burst_duration(),
@@ -1443,45 +1495,45 @@ impl PipelineRunner {
                         (None, None)
                     };
 
-                {
-                    #[cfg(feature = "profiling")]
-                    let (
-                        rx_loaded_cycles,
-                        rx_empty_cycles,
-                        rx_replenish_avg_cycles,
-                        rx_replenish_total_cycles,
-                        rx_replenish_calls,
-                    ) = if let Some(rx_node) = node_ref.downcast_ref::<crate::nodes::BatchRxNode>()
-                    {
-                        (
-                            Some(rx_node.loaded_cycles()),
-                            Some(rx_node.empty_cycles()),
-                            Some(rx_node.replenish_avg_cycles()),
-                            Some(rx_node.replenish_total_cycles()),
-                            Some(rx_node.replenish_calls()),
-                        )
-                    } else {
-                        (None, None, None, None, None)
-                    };
+                #[cfg(feature = "profiling")]
+                let (
+                    rx_loaded_cycles,
+                    rx_empty_cycles,
+                    rx_replenish_avg_cycles,
+                    rx_replenish_total_cycles,
+                    rx_replenish_calls,
+                ) = if metadata.kind == NodeKind::BatchRx {
+                    let rx_node = node_ref
+                        .downcast_ref::<crate::nodes::BatchRxNode>()
+                        .expect("cached BatchRxNode metadata mismatch");
+                    (
+                        Some(rx_node.loaded_cycles()),
+                        Some(rx_node.empty_cycles()),
+                        Some(rx_node.replenish_avg_cycles()),
+                        Some(rx_node.replenish_total_cycles()),
+                        Some(rx_node.replenish_calls()),
+                    )
+                } else {
+                    (None, None, None, None, None)
+                };
 
-                    NodeStats {
-                        node_id: node.id().clone(),
-                        packets_processed: node.processed_packets(),
-                        burst_duration_cycles,
-                        burst_duration,
-                        #[cfg(feature = "profiling")]
-                        profiling_cycles: node.profiling_cycles(),
-                        #[cfg(feature = "profiling")]
-                        rx_loaded_cycles,
-                        #[cfg(feature = "profiling")]
-                        rx_empty_cycles,
-                        #[cfg(feature = "profiling")]
-                        rx_replenish_avg_cycles,
-                        #[cfg(feature = "profiling")]
-                        rx_replenish_total_cycles,
-                        #[cfg(feature = "profiling")]
-                        rx_replenish_calls,
-                    }
+                NodeStats {
+                    node_id: metadata.node_id.clone(),
+                    packets_processed: node.processed_packets(),
+                    burst_duration_cycles,
+                    burst_duration,
+                    #[cfg(feature = "profiling")]
+                    profiling_cycles: node.profiling_cycles(),
+                    #[cfg(feature = "profiling")]
+                    rx_loaded_cycles,
+                    #[cfg(feature = "profiling")]
+                    rx_empty_cycles,
+                    #[cfg(feature = "profiling")]
+                    rx_replenish_avg_cycles,
+                    #[cfg(feature = "profiling")]
+                    rx_replenish_total_cycles,
+                    #[cfg(feature = "profiling")]
+                    rx_replenish_calls,
                 }
             })
             .collect();
@@ -1503,14 +1555,7 @@ impl PipelineRunner {
 
     /// Check if this pipeline contains a PacketGenerator
     pub fn has_generator(&self) -> bool {
-        use std::any::Any;
-        for node in &self.nodes {
-            let node_ref = &**node as &dyn Any;
-            if let Some(_gen_node) = node_ref.downcast_ref::<GeneratorNode>() {
-                return true;
-            }
-        }
-        false
+        !self.generator_indices.is_empty()
     }
 
     /// Check if all PacketGenerators in this pipeline are finished
@@ -1521,20 +1566,20 @@ impl PipelineRunner {
         if self.retry_node.is_some() {
             return false;
         }
+        if self.generator_indices.is_empty() {
+            return false;
+        }
         use std::any::Any;
-        let mut found_generator = false;
-        for node in &self.nodes {
-            // Try to downcast to PacketGenNode
-            let node_ref = &**node as &dyn Any;
-            if let Some(gen_node) = node_ref.downcast_ref::<GeneratorNode>() {
-                found_generator = true;
-                if !gen_node.is_finished() {
-                    return false; // Found an unfinished generator
-                }
+        for &idx in &self.generator_indices {
+            let node_ref = &*self.nodes[idx] as &dyn Any;
+            let gen_node = node_ref
+                .downcast_ref::<GeneratorNode>()
+                .expect("cached GeneratorNode metadata mismatch");
+            if !gen_node.is_finished() {
+                return false; // Found an unfinished generator
             }
         }
-        // Return true only if we found at least one generator and all are finished
-        found_generator
+        true
     }
 }
 
@@ -1585,7 +1630,7 @@ impl PipelineStats {
 
 #[derive(Debug, Clone)]
 pub struct NodeStats {
-    pub node_id: NodeId,
+    pub node_id: Arc<NodeId>,
     pub packets_processed: u64,
     pub burst_duration_cycles: Option<u64>,
     pub burst_duration: Option<std::time::Duration>,
@@ -1857,7 +1902,7 @@ struct PipelineAccumulatorTotals {
 
 /// A per-node stats row merged across all instances that ran the same node id.
 struct MergedNode {
-    node_id: NodeId,
+    node_id: Arc<NodeId>,
     packets_processed: u64,
     #[cfg(feature = "profiling")]
     profiling_cycles: u64,
@@ -1943,17 +1988,7 @@ pub fn spawn_worker_pipelines(
     }
 
     // Capture the TSC start timestamp
-    let tsc_start: u64;
-    unsafe {
-        std::arch::asm!(
-            "rdtsc",
-            "shl rdx, 32",
-            "or rax, rdx",
-            out("rax") tsc_start,
-            out("rdx") _,
-            options(nostack, nomem)
-        );
-    }
+    let tsc_start = rdtsc();
     tokio::task::spawn_blocking(move || {
         // Manually construct the core ID and force the thread onto it
         let core = core_affinity::CoreId { id: core_id.id };
@@ -2038,8 +2073,6 @@ pub fn spawn_worker_pipelines(
         // Tracks pipelines that have been stopped on request and retired from scheduling.
         // Their stats are logged once at the moment of stop and not again at shutdown.
         let mut retired = vec![false; num_pipelines];
-        // Thread-level idle tracker
-        let _global_idle_spins = 0u32;
         // The maximum number of consecutive loops to skip a dead pipeline.
         // 32 means we check the veth at least once every 32 physical loops.
         const MAX_SKIP_PENALTY: u32 = 512;
@@ -2096,8 +2129,6 @@ pub fn spawn_worker_pipelines(
                 }
             }
 
-            let mut _work_done_this_tick = false;
-
             for i in 0..num_pipelines {
                 // Pipelines stopped on request are retired and no longer scheduled.
                 if retired[i] {
@@ -2144,8 +2175,7 @@ pub fn spawn_worker_pipelines(
                 let mut packets_processed = packets_processed as usize;
 
                 if packets_processed > 0 || timer_work_done {
-                    _work_done_this_tick = true; // Mark that the core did actual work
-                                                 // TRAFFIC DETECTED! Reset all penalties.
+                    // TRAFFIC DETECTED! Reset all penalties.
                     idle_streaks[i] = 0;
                     skip_counters[i] = 0;
 
@@ -2264,7 +2294,7 @@ mod stop_aggregator_tests {
     fn stats(worker_id: usize, instance_index: u32, packets: u64) -> PipelineStats {
         // Single-node fixture; build the vec directly to satisfy clippy.
         let node_stats = vec![NodeStats {
-            node_id: NodeId::new(0, "rx".to_string()),
+            node_id: Arc::new(NodeId::new(0, "rx".to_string())),
             packets_processed: packets,
             burst_duration_cycles: None,
             burst_duration: None,

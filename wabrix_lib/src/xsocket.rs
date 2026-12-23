@@ -13,7 +13,6 @@ use wabrix_base::system::try_get_tsc_frequency;
 use wabrix_base::{RuntimeUmemConfig, SystemBus};
 use xsk_core::config::SocketConfig;
 use xsk_core::config::{BindFlags, Interface, LibxdpFlags, QueueSize, XdpFlags};
-use xsk_core::socket::XdpStatistics;
 use xsk_core::{CompQueue, FillQueue, FrameDesc, RxQueue, Socket, TxQueue, Umem};
 
 /// Configuration specific to a single socket/queue.
@@ -65,7 +64,7 @@ mod tx;
 pub use rx::XSocketRx;
 #[cfg(feature = "profiling")]
 use rx::{RxCallProfile, RX_CALL_PATH_COUNT};
-use rx::{RX_BATCH_TOP_UP_WAIT_NS, RX_TSC_NS_PER_TICK_SHIFT};
+use rx::{fill_replenish_threshold, RX_BATCH_TOP_UP_WAIT_NS, RX_TSC_NS_PER_TICK_SHIFT};
 pub use tx::XSocketTx;
 
 impl XSocket {
@@ -207,11 +206,6 @@ impl XSocket {
     // Frame management is now done at the worker level through XSocketRx/Tx.
 
     // --- Accessors ---
-    #[inline(always)]
-    pub fn umem_ptr(&self) -> *mut u8 {
-        self.umem.as_ptr() as *mut u8
-    }
-
     /// Returns the raw file descriptor of the AF_XDP socket.
     /// This is required to register the socket in the BPF XSKS-MAP.
     #[inline]
@@ -335,12 +329,6 @@ impl XSocket {
         Ok(())
     }
 
-    // IMPORTANT: Verify compatibility before TX
-    #[inline]
-    pub fn is_compatible(&self, other_group_id: usize) -> bool {
-        self.group_id() == other_group_id
-    }
-
     /// Returns the logical Core ID assigned to this manager.
     #[inline(always)]
     pub fn core_id(&self) -> usize {
@@ -366,17 +354,8 @@ impl XSocket {
     }
 
     #[inline(always)]
-    pub fn frames_per_core(&self) -> u32 {
-        self.config.umem_config.frame_count
-    }
-
-    #[inline(always)]
     pub fn umem_config(&self) -> &RuntimeUmemConfig {
         &self.config.umem_config
-    }
-
-    pub fn xdp_rx_statistics(&self) -> std::io::Result<XdpStatistics> {
-        self.rx_queue.fd().xdp_statistics()
     }
 
     /// Split this XSocket into separate RX and TX components
@@ -440,8 +419,8 @@ impl XSocket {
             total_produced: 0,
             total_received: 0,
             empty_spins: 0,
-            last_logged_block: 0,
             fill_deficit: 0,
+            fill_replenish_threshold: fill_replenish_threshold(self.config.umem_config.fq_size),
             fill_replenish_attempts: 0,
             fill_lock_busy: 0,
             fill_registry_empty: 0,

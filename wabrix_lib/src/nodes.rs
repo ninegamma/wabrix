@@ -1,8 +1,8 @@
+#[cfg(feature = "profiling")]
+use crate::rdtsc;
 use anyhow::{anyhow, Result};
 use crossbeam_utils::CachePadded;
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "profiling")]
-use std::arch::x86_64::_rdtsc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use ts_rs::TS;
@@ -156,7 +156,7 @@ impl Node for BatchRxNode {
 
     fn process(&mut self, batch: &mut Batch) -> Directive {
         #[cfg(feature = "profiling")]
-        let start_cycles = unsafe { _rdtsc() };
+        let start_cycles = rdtsc();
 
         // The runner owns clearing the reused working batch before invoking a
         // source node; avoid clearing it a second time here.
@@ -174,7 +174,7 @@ impl Node for BatchRxNode {
 
                     #[cfg(feature = "profiling")]
                     {
-                        let end_cycles = unsafe { _rdtsc() };
+                        let end_cycles = rdtsc();
                         let elapsed = end_cycles - start_cycles;
                         self.total_cycles += elapsed;
                         self.loaded_cycles += elapsed;
@@ -185,7 +185,7 @@ impl Node for BatchRxNode {
                 } else {
                     #[cfg(feature = "profiling")]
                     {
-                        let end_cycles = unsafe { _rdtsc() };
+                        let end_cycles = rdtsc();
                         let elapsed = end_cycles - start_cycles;
                         self.total_cycles += elapsed;
                         self.empty_cycles += elapsed;
@@ -207,7 +207,7 @@ impl Node for BatchRxNode {
 
                 #[cfg(feature = "profiling")]
                 {
-                    let end_cycles = unsafe { _rdtsc() };
+                    let end_cycles = rdtsc();
                     let elapsed = end_cycles - start_cycles;
                     self.total_cycles += elapsed;
                     self.empty_cycles += elapsed;
@@ -308,7 +308,7 @@ impl Node for BatchTxNode {
     fn process(&mut self, batch: &mut Batch) -> Directive {
         log::trace!("TX Node: Received batch of len {}", batch.len());
         #[cfg(feature = "profiling")]
-        let start_cycles = unsafe { _rdtsc() };
+        let start_cycles = rdtsc();
 
         // WE DO NOT RETURN EARLY ON EMPTY BATCHES.
         // We must call transmit_batch() so the underlying XSocket can read the
@@ -348,7 +348,7 @@ impl Node for BatchTxNode {
 
         #[cfg(feature = "profiling")]
         {
-            let end_cycles = unsafe { _rdtsc() };
+            let end_cycles = rdtsc();
             self.total_cycles += end_cycles - start_cycles;
         }
 
@@ -378,81 +378,7 @@ impl Node for BatchTxNode {
 }
 
 use crate::{BatchRx, BatchTx};
-use crossbeam_channel::Sender;
 use log::warn;
-
-pub struct QueueNode {
-    id: NodeId,
-    /// The sender side of a channel leading to another Scheduler/Core
-    tx: Sender<Batch>,
-    /// The ID of the node that should process this batch on the destination side
-    #[allow(dead_code)]
-    next_node_id: NodeId,
-    processed_packets: u64,
-    #[cfg(feature = "profiling")]
-    total_cycles: u64,
-}
-
-impl QueueNode {
-    pub fn new(id: NodeId, tx: Sender<Batch>, next_node_id: NodeId) -> Self {
-        Self {
-            id,
-            tx,
-            next_node_id,
-            processed_packets: 0,
-            #[cfg(feature = "profiling")]
-            total_cycles: 0,
-        }
-    }
-}
-
-impl Node for QueueNode {
-    fn id(&self) -> &NodeId {
-        &self.id
-    }
-
-    fn process(&mut self, batch: &mut Batch) -> Directive {
-        #[cfg(feature = "profiling")]
-        let start_cycles = unsafe { _rdtsc() };
-
-        // We take ownership of the batch data to move it into the channel.
-        // We replace the local batch with an empty one.
-        let batch_to_send = std::mem::replace(batch, Batch::new());
-        let packet_count = batch_to_send.len();
-        // Attempt to send the batch to the next processing stage
-        let result = match self.tx.try_send(batch_to_send) {
-            Ok(_) => {
-                // Return Stop because this thread's RTC path for this batch ends here.
-                self.processed_packets += packet_count as u64;
-                Directive::Stop
-            }
-            Err(e) => {
-                // If the queue is full, we must drop the batch.
-                // Because Batch contains Pdus, and Pdus have a Drop impl,
-                // the frames will automatically return to the original UMEM.
-                warn!("QueueNode {}: Drop due to congestion: {}", self.id, e);
-                Directive::Stop
-            }
-        };
-
-        #[cfg(feature = "profiling")]
-        {
-            let end_cycles = unsafe { _rdtsc() };
-            self.total_cycles += end_cycles - start_cycles;
-        }
-
-        result
-    }
-
-    fn processed_packets(&self) -> u64 {
-        self.processed_packets
-    }
-
-    #[cfg(feature = "profiling")]
-    fn profiling_cycles(&self) -> u64 {
-        self.total_cycles
-    }
-}
 
 /// A sink node that intentionally discards all packets it receives.
 /// Useful for:
@@ -488,7 +414,7 @@ impl Node for DropNode {
 
     fn process(&mut self, batch: &mut Batch) -> Directive {
         #[cfg(feature = "profiling")]
-        let start_cycles = unsafe { std::arch::x86_64::_rdtsc() };
+        let start_cycles = rdtsc();
 
         let count = batch.len();
         if count > 0 {
@@ -498,12 +424,12 @@ impl Node for DropNode {
             }
             log::trace!("DropNode {}: Dropped {} packets", self.id, count);
             // 🚀 BOOM: 1-Call Amortized Bulk Drop!
-            batch.bulk_drop();
+            batch.clear();
         }
 
         #[cfg(feature = "profiling")]
         {
-            let end_cycles = unsafe { std::arch::x86_64::_rdtsc() };
+            let end_cycles = rdtsc();
             self.total_cycles += end_cycles - start_cycles;
         }
 
@@ -553,7 +479,7 @@ impl Node for FastParserNode {
 
     fn process(&mut self, batch: &mut Batch) -> Directive {
         #[cfg(feature = "profiling")]
-        let start_cycles = unsafe { _rdtsc() };
+        let start_cycles = rdtsc();
 
         let len = batch.len();
         if len == 0 {
@@ -561,6 +487,7 @@ impl Node for FastParserNode {
         }
 
         let prefetch_dist = 4;
+        let trace_enabled = log::log_enabled!(log::Level::Trace);
 
         for i in 0..len {
             // 1. Pre-fetch the data for a future PDU in the batch
@@ -579,14 +506,16 @@ impl Node for FastParserNode {
             let current_pdu = &mut batch[i];
             current_pdu.parse_fast();
 
-            log::trace!("Current Pdu: {}", current_pdu);
+            if trace_enabled {
+                log::trace!("Current Pdu: {}", current_pdu);
+            }
         }
 
         self.processed_packets += len as u64;
 
         #[cfg(feature = "profiling")]
         {
-            let end_cycles = unsafe { _rdtsc() };
+            let end_cycles = rdtsc();
             self.total_cycles += end_cycles - start_cycles;
         }
 

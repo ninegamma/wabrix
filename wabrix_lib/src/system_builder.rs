@@ -632,6 +632,17 @@ mod tests {
                 .expect("valid test frame partition maps");
     }
 
+    fn allocate_frames(
+        registry: &mut FrameRegistry,
+        umem_id: usize,
+        count: usize,
+    ) -> Vec<FrameToken> {
+        let mut frames = vec![FrameToken::new(umem_id as u32, 0); count];
+        let allocated = registry.allocate_batch_into(umem_id, &mut frames);
+        frames.truncate(allocated);
+        frames
+    }
+
     #[test]
     fn test_direct_partition_slot_frame_token_lookup() {
         let (mut bus, configs) = create_test_bus_and_configs();
@@ -692,7 +703,7 @@ mod tests {
         assert_eq!(registry.total_free_frames(), 100);
 
         // All frames should identify UMEM 0 directly.
-        let frames = registry.allocate_batch(0, 100);
+        let frames = allocate_frames(&mut registry, 0, 100);
         assert_eq!(frames.len(), 100);
         for &f in &frames {
             assert_eq!(f.umem_id(), 0, "frame {f} must belong to UMEM 0");
@@ -764,14 +775,14 @@ mod tests {
         assert_eq!(registry.total_free_frames(), 6144);
 
         // All frames from UMEM 0 carry that group ID.
-        let frames0 = registry.allocate_batch(0, 4096);
+        let frames0 = allocate_frames(&mut registry, 0, 4096);
         assert_eq!(frames0.len(), 4096);
         for &f in &frames0 {
             assert_eq!(f.umem_id(), 0, "frame {f} must belong to UMEM 0");
         }
 
         // All frames from UMEM 1 carry that group ID.
-        let frames1 = registry.allocate_batch(1, 2048);
+        let frames1 = allocate_frames(&mut registry, 1, 2048);
         assert_eq!(frames1.len(), 2048);
         for &f in &frames1 {
             assert_eq!(f.umem_id(), 1, "frame {f} must belong to UMEM 1");
@@ -829,14 +840,14 @@ mod tests {
         );
 
         // Allocate 10 frames from UMEM 0.
-        let frames = registry.allocate_batch(0, 10);
+        let frames = allocate_frames(&mut registry, 0, 10);
         assert_eq!(frames.len(), 10);
         for &f in &frames {
             assert_eq!(f.umem_id(), 0, "frame {f} must be from UMEM 0");
         }
 
         // Allocate 5 frames from UMEM 1.
-        let frames = registry.allocate_batch(1, 5);
+        let frames = allocate_frames(&mut registry, 1, 5);
         assert_eq!(frames.len(), 5);
         for &f in &frames {
             assert_eq!(f.umem_id(), 1, "frame {f} must be from UMEM 1");
@@ -866,7 +877,7 @@ mod tests {
         let mut registry =
             FrameRegistry::new(0, vec![(0, partition)], queue, bus.clone(), configs.clone());
 
-        let frames = registry.allocate_batch(0, 10);
+        let frames = allocate_frames(&mut registry, 0, 10);
         assert_eq!(frames.len(), 10);
         assert_eq!(registry.total_free_frames(), 90);
 
@@ -913,7 +924,7 @@ mod tests {
         assert_eq!(registry.total_free_frames(), 1024);
 
         // All 1024 frames belong to UMEM 0.
-        let frames = registry.allocate_batch(0, 1024);
+        let frames = allocate_frames(&mut registry, 0, 1024);
         assert_eq!(frames.len(), 1024);
         for &f in &frames {
             assert_eq!(f.umem_id(), 0);
@@ -941,11 +952,11 @@ mod tests {
         let mut registry =
             FrameRegistry::new(0, vec![(0, partition)], queue, bus.clone(), configs.clone());
 
-        let frames = registry.allocate_batch(0, 20); // request more than available
+        let frames = allocate_frames(&mut registry, 0, 20); // request more than available
         assert_eq!(frames.len(), 10);
         assert_eq!(registry.total_free_frames(), 0);
 
-        let frames = registry.allocate_batch(0, 5);
+        let frames = allocate_frames(&mut registry, 0, 5);
         assert_eq!(frames.len(), 0);
     }
 
@@ -974,7 +985,7 @@ mod tests {
         assert_eq!(registry.total_free_frames(), 512);
 
         // Frame tokens carry UMEM-local indices directly.
-        let frames = registry.allocate_batch(0, 512);
+        let frames = allocate_frames(&mut registry, 0, 512);
         assert_eq!(frames.len(), 512);
         for &frame_token in &frames {
             assert_eq!(frame_token.umem_id(), 0);

@@ -10,6 +10,14 @@ pub mod generator_node;
 pub(crate) mod system_runner;
 pub mod toml_parser;
 
+/// Reads the x86_64 Time Stamp Counter.
+///
+/// The dataplane targets x86_64 CPUs with the TSC instruction available.
+#[inline(always)]
+pub(crate) fn rdtsc() -> u64 {
+    unsafe { std::arch::x86_64::_rdtsc() }
+}
+
 // Include the generated BPF skeleton code
 pub mod xscrubber_skel {
     include!(concat!(env!("OUT_DIR"), "/xscrubber.skel.rs"));

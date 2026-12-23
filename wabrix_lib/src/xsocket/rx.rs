@@ -1,5 +1,5 @@
 use super::{XdpSocketConfig, MAX_FILL};
-use crate::{Batch, BatchRx};
+use crate::{rdtsc, Batch, BatchRx};
 use log::trace;
 #[cfg(feature = "profiling")]
 use log::debug;
@@ -48,14 +48,8 @@ pub(super) struct RxCallProfile {
     frames_replenished: u64,
 }
 
-#[inline(always)]
-fn read_tsc() -> u64 {
-    // SAFETY: The dataplane targets x86_64 CPUs with the TSC instruction available.
-    unsafe { core::arch::x86_64::_rdtsc() }
-}
-
 #[inline]
-fn fill_replenish_threshold(fill_queue_size: u32) -> usize {
+pub(super) fn fill_replenish_threshold(fill_queue_size: u32) -> usize {
     // Keep large-ring refills amortized over 1024 packets, but refill small
     // rings before they empty: a fixed 1024-packet deficit can stall them.
     (fill_queue_size as usize / 2).clamp(1, 1024)
@@ -216,9 +210,9 @@ pub struct XSocketRx {
     pub(super) total_produced: usize,
     pub(super) total_received: usize,
     pub(super) empty_spins: usize,
-    #[allow(dead_code)]
-    pub(super) last_logged_block: usize, // helper for logging
     pub(super) fill_deficit: usize, // for more targeted replenishing
+    /// Precomputed fill deficit threshold for replenishing the Fill Queue.
+    pub(super) fill_replenish_threshold: usize,
     // RX Fill Queue diagnostics. These counters are deliberately local to the
     // socket/worker so they can be updated without atomics in the hot path.
     pub(super) fill_replenish_attempts: u64,
@@ -330,13 +324,6 @@ impl XSocketRx {
         self.prof_replenish_calls
     }
 
-    // Unconditional Wakeup
-    pub fn wakeup_fill_queue_force(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        // Reuse the zero-timeout wakeup and preserve actual syscall failures.
-        self.wakeup_rx_queue()?;
-        Ok(())
-    }
-
     fn wakeup_rx_queue(&self) -> Result<(), Errno> {
         // Create a poll structure asking for POLLIN (Read) events
         // SAFETY: self.fd is a valid file descriptor for the lifetime of this call
@@ -370,7 +357,7 @@ impl XSocketRx {
             return 0;
         }
         #[cfg(feature = "profiling")]
-        let start_cycles = read_tsc();
+        let start_cycles = rdtsc();
         // Fine-grained refill timestamps are only used by trace diagnostics.
         // Avoid the extra per-stage TSC reads in normal profiling builds.
         #[cfg(feature = "profiling")]
@@ -417,7 +404,7 @@ impl XSocketRx {
         let available = requested_count;
 
         #[cfg(feature = "profiling")]
-        let t0 = if detailed_timing { read_tsc() } else { 0 };
+        let t0 = if detailed_timing { rdtsc() } else { 0 };
 
         // Acquire Lock on the Fill Queue
         // (Shared because multiple sockets/queues might map to the same UMEM)
@@ -479,7 +466,7 @@ impl XSocketRx {
         // 1. Allocate Frames directly into our pre-allocated struct buffer (NO MEMSET!)
 
         #[cfg(feature = "profiling")]
-        let t1 = if detailed_timing { read_tsc() } else { 0 };
+        let t1 = if detailed_timing { rdtsc() } else { 0 };
 
         let umem_id = self.umem_group_id();
         let actual_batch = frame_registry.allocate_batch_into(
@@ -488,7 +475,7 @@ impl XSocketRx {
         );
 
         #[cfg(feature = "profiling")]
-        let t2 = if detailed_timing { read_tsc() } else { 0 };
+        let t2 = if detailed_timing { rdtsc() } else { 0 };
 
         if actual_batch == 0 {
             // No frames left! This implies the worker is processing too slowly
@@ -531,7 +518,7 @@ impl XSocketRx {
         }
 
         #[cfg(feature = "profiling")]
-        let t3 = if detailed_timing { read_tsc() } else { 0 };
+        let t3 = if detailed_timing { rdtsc() } else { 0 };
 
         // Produce unconditionally first
         // SAFETY: These freshly allocated frames belong to this fill ring's
@@ -547,7 +534,7 @@ impl XSocketRx {
 
         // THEN wake the kernel if needed
         #[cfg(feature = "profiling")]
-        let t4 = if detailed_timing { read_tsc() } else { 0 };
+        let t4 = if detailed_timing { rdtsc() } else { 0 };
 
         if needs_wakeup {
             // NOTE: This syscall will still cost ~1,500 cycles when it triggers,
@@ -560,7 +547,7 @@ impl XSocketRx {
         }
 
         #[cfg(feature = "profiling")]
-        let t5 = if detailed_timing { read_tsc() } else { 0 };
+        let t5 = if detailed_timing { rdtsc() } else { 0 };
 
         // Return every frame that was allocated but not submitted. This also
         // restores the whole batch when the Fill Queue produces zero frames.
@@ -626,11 +613,11 @@ impl XSocketRx {
         }
 
         #[cfg(feature = "profiling")]
-        let t6 = if detailed_timing { read_tsc() } else { 0 };
+        let t6 = if detailed_timing { rdtsc() } else { 0 };
 
         #[cfg(feature = "profiling")]
         {
-            let end_cycles = read_tsc();
+            let end_cycles = rdtsc();
             let duration = end_cycles - start_cycles;
 
             self.prof_replenish_cycles += duration;
@@ -702,7 +689,7 @@ impl BatchRx for XSocketRx {
         #[cfg(feature = "profiling")]
         let profiled_at_entry = self.prof_started;
         #[cfg(feature = "profiling")]
-        let t0 = if self.prof_started { read_tsc() } else { 0 };
+        let t0 = if self.prof_started { rdtsc() } else { 0 };
 
         // 1. Process returns from TX side (via SystemBus)
         // This reclaims frames that TX completed
@@ -737,7 +724,7 @@ impl BatchRx for XSocketRx {
         // Always try to keep the fill queue as full as possible.
         // The kernel drops packets if the fill queue is empty when packets arrive.
         self.max_fill_deficit = self.max_fill_deficit.max(self.fill_deficit);
-        if self.fill_deficit >= fill_replenish_threshold(self.config.umem_config.fq_size) {
+        if self.fill_deficit >= self.fill_replenish_threshold {
             #[cfg(feature = "profiling")]
             {
                 fill_replenish_attempted = true;
@@ -768,7 +755,7 @@ impl BatchRx for XSocketRx {
         #[cfg(feature = "profiling")]
         {
             if self.prof_started {
-                let t1 = read_tsc();
+                let t1 = rdtsc();
                 self.prof_reclaim_replenish_cycles += t1 - t0;
             }
             // ⏱️ END STAGE 1
@@ -785,7 +772,7 @@ impl BatchRx for XSocketRx {
 
         // ⏱️ START STAGE 2: Lockless Consume
         #[cfg(feature = "profiling")]
-        let t1 = if self.prof_started { read_tsc() } else { 0 };
+        let t1 = if self.prof_started { rdtsc() } else { 0 };
 
         // USING PRE-ALLOCATED STRUCT BUFFER
         // We slice into the buffer we already own. Zero memory allocation, zero memset overhead!
@@ -798,7 +785,7 @@ impl BatchRx for XSocketRx {
         };
 
         #[cfg(feature = "profiling")]
-        let t2 = if self.prof_started { read_tsc() } else { 0 };
+        let t2 = if self.prof_started { rdtsc() } else { 0 };
 
         #[cfg(feature = "profiling")]
         {
@@ -881,7 +868,7 @@ impl BatchRx for XSocketRx {
                 #[cfg(feature = "profiling")]
                 if self.prof_started && self.empty_spins >= 51200 {
                     self.prof_started = false;
-                    let now = read_tsc();
+                    let now = rdtsc();
                     log::debug!(
                         "**** Traffic burst ended after ~ {} TSC ticks ({} us)",
                         (now - self.prof_burst_start).separated_string(),
@@ -943,7 +930,7 @@ impl BatchRx for XSocketRx {
         // End the wakeup stage before any optional short-batch waiting so stage
         // timings remain additive in the periodic RX cycle breakdown.
         #[cfg(feature = "profiling")]
-        let t3 = if self.prof_started { read_tsc() } else { 0 };
+        let t3 = if self.prof_started { rdtsc() } else { 0 };
         #[cfg(feature = "profiling")]
         if self.prof_started {
             self.prof_wakeup_cycles += t3 - t2;
@@ -958,12 +945,12 @@ impl BatchRx for XSocketRx {
             if rcvd < target {
                 #[cfg(feature = "profiling")]
                 let packets_before_top_up = rcvd;
-                let top_up_start = read_tsc();
+                let top_up_start = rdtsc();
                 #[cfg(feature = "profiling")]
                 let mut top_up_poll_error = false;
 
                 loop {
-                    let elapsed_ticks = read_tsc().wrapping_sub(top_up_start);
+                    let elapsed_ticks = rdtsc().wrapping_sub(top_up_start);
                     if elapsed_ticks >= self.rx_batch_top_up_wait_ticks {
                         break;
                     }
@@ -989,7 +976,7 @@ impl BatchRx for XSocketRx {
 
                         // Account for the ring check before choosing a timeout
                         // so this optimization does not extend the wait budget.
-                        let elapsed_ticks = read_tsc().wrapping_sub(top_up_start);
+                        let elapsed_ticks = rdtsc().wrapping_sub(top_up_start);
                         if elapsed_ticks >= self.rx_batch_top_up_wait_ticks {
                             break;
                         }
@@ -1065,7 +1052,7 @@ impl BatchRx for XSocketRx {
                 }
 
                 #[cfg(feature = "profiling")]
-                let top_up_ticks = read_tsc().wrapping_sub(top_up_start);
+                let top_up_ticks = rdtsc().wrapping_sub(top_up_start);
                 #[cfg(feature = "profiling")]
                 if self.prof_started {
                     self.prof_rx_batch_top_up_ticks += top_up_ticks;
@@ -1092,7 +1079,7 @@ impl BatchRx for XSocketRx {
             #[cfg(feature = "profiling")]
             if !self.prof_started {
                 self.prof_started = true;
-                self.prof_burst_start = read_tsc();
+                self.prof_burst_start = rdtsc();
 
                 // Start a fresh NAPI diagnostic window for this traffic burst.
                 // The poll that discovers the first packet is intentionally not
@@ -1220,12 +1207,12 @@ impl BatchRx for XSocketRx {
 
         // ⏱️ START STAGE 4: PDU Batching
         #[cfg(feature = "profiling")]
-        let t3_for_stage4 = if self.prof_started { read_tsc() } else { 0 };
+        let t3_for_stage4 = if self.prof_started { rdtsc() } else { 0 };
 
         // 6. Process the received packets
         // Read the shared fallback timestamp only when a cache field uses it,
         // saving one TSC instruction per nonempty batch without a binding.
-        let rx_timestamp = rx_timestamp_binding.map(|binding| (binding, read_tsc()));
+        let rx_timestamp = rx_timestamp_binding.map(|binding| (binding, rdtsc()));
 
         // Select whether to inspect UMEM for a hardware timestamp once per
         // burst. The receive TSC is the fallback when no hardware value exists.
@@ -1260,7 +1247,7 @@ impl BatchRx for XSocketRx {
         #[cfg(feature = "profiling")]
         {
             if self.prof_started {
-                let t4 = read_tsc();
+                let t4 = rdtsc();
                 self.prof_pdu_batch_cycles += t4 - t3_for_stage4;
             }
             // ⏱️ END STAGE 4
@@ -1332,7 +1319,7 @@ impl BatchRx for XSocketRx {
         {
             if self.prof_started && profiled_at_entry {
                 // Time reclaim through packet-to-PDU batching; exclude the accounting update itself.
-                let call_cycles = read_tsc() - t0;
+                let call_cycles = rdtsc() - t0;
                 // Path index bits: NAPI poll, local spin, then fill-ring replenish attempt.
                 let path = (usize::from(used_napi_poll) << 2)
                     | (usize::from(used_local_spin) << 1)
@@ -1697,7 +1684,7 @@ mod tests {
                 assert_eq!(pdu.to_frame_desc().addr(), desc.addr());
                 assert_eq!(pdu.data_len(), desc.length());
             }
-            batch.bulk_drop();
+            batch.clear();
             assert_eq!(
                 bus.bus_senders[0].pop(),
                 Some(FrameReturnItem::Single(FrameToken::new(0, 0)))

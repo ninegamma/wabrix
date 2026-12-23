@@ -234,10 +234,13 @@ impl Batch {
     /// Clear the batch by bulk-releasing PDUs back to UMEM.
     #[inline]
     pub fn clear(&mut self) {
-        // Delegate to the optimized bulk path: one TLS registry lookup per batch
-        // instead of a per-PDU drop_in_place -> Pdu::drop -> release_local chain,
-        // and no bounds-checked indexing of `self.packets` per element.
-        self.bulk_drop();
+        // One TLS registry lookup per batch instead of a per-PDU
+        // drop_in_place -> Pdu::drop -> release_local chain, and no
+        // bounds-checked indexing of `self.packets` per element.
+        unsafe {
+            bulk_drop_slice(self.packets.as_mut_ptr(), self.count);
+        }
+        self.count = 0;
     }
 
     /// Takes the Pdu out of the slot and shifts remaining elements left.
@@ -440,21 +443,13 @@ impl Batch {
     }
 
 
-    /// Optimized bulk release of PDUs back to the UMEM.
-    /// This bypasses the individual Drop overhead for each PDU.
-    pub fn bulk_drop(&mut self) {
-        unsafe {
-            bulk_drop_slice(self.packets.as_mut_ptr(), self.count);
-        }
-        self.count = 0;
-    }
 }
 
 // Ensure proper cleanup if the Batch itself is dropped
 impl Drop for Batch {
     fn drop(&mut self) {
-        self.bulk_drop();
-        // SAFETY: `bulk_drop` leaves no live PDUs in the storage, so it can be
+        self.clear();
+        // SAFETY: `clear` leaves no live PDUs in the storage, so it can be
         // safely returned to the pool and reused by a future Batch.
         let packets = core::mem::take(&mut self.packets);
         recycle_packet_storage(packets);

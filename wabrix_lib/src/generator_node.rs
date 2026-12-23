@@ -1,4 +1,5 @@
 use crate::config::hot_config::{HotPipelineConfig, NodeDynamicState};
+use crate::rdtsc;
 use arc_swap::ArcSwap;
 use crossbeam_utils::CachePadded;
 use log::{info, warn};
@@ -9,7 +10,6 @@ use network_types::tcp::TcpHdr;
 use rand::prelude::SmallRng;
 use rand::TryRng;
 use serde::{Deserialize, Serialize};
-use std::arch::x86_64::_rdtsc;
 use std::mem::MaybeUninit;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -387,7 +387,7 @@ impl Node for GeneratorNode {
 
     fn process(&mut self, batch: &mut Batch) -> Directive {
         #[cfg(feature = "profiling")]
-        let start_cycles = unsafe { _rdtsc() };
+        let start_cycles = rdtsc();
 
         // =========================================================
         // 1. DYNAMIC HOT-CONFIG (GUI CONTROL)
@@ -482,13 +482,7 @@ impl Node for GeneratorNode {
             return Directive::Next((&self.next_node).into());
         }
 
-        // Failsafe for CLI mode
-        if self.finished {
-            batch.clear();
-            return Directive::Next((&self.next_node).into());
-        }
-
-        let now = unsafe { _rdtsc() };
+        let now = rdtsc();
         if self.start_time == 0 {
             self.start_time = now;
         }
@@ -689,7 +683,7 @@ impl Node for GeneratorNode {
 
             #[cfg(feature = "profiling")]
             {
-                let end_cycles = unsafe { _rdtsc() };
+                let end_cycles = rdtsc();
                 self.total_cycles += end_cycles - start_cycles;
             }
 
