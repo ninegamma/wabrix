@@ -1,105 +1,120 @@
 # Lifecycle of Workers and Pipelines
 
-The lifecycle of a worker thread and the lifecycle of the pipelines it executes must be decoupled but highly cooperative. Workers are persistent execution engines pinned to physical cores, while pipelines are dynamic workloads that transition through states (Running, Paused, Stopping) via the lock-free control plane.
+A worker thread is a persistent, core-pinned execution loop. Pipelines assigned to
+it are run-to-completion workloads that read their operational state from an
+`ArcSwap<HotPipelineConfig>` snapshot. Pipeline state changes are published by the
+control plane or reconciled from a live `apply`; workers do not receive a separate
+thread per pipeline state.
 
-Because the architecture leverages xsk for direct AF_XDP socket management, the worker must precisely orchestrate the hardware rings and the thread-local FrameRegistry during any pipeline state transition to prevent memory leaks or ring starvation.
+## Worker lifecycle
 
-Here is the architectural approach for handling this interaction.
-The Worker Lifecycle
+1. **Startup.** The worker pins itself to its configured CPU core, applies the
+   configured CPU frequency policy (`turbo = true` restores hardware frequency
+   limits; `turbo = false` locks the core to its base frequency), attempts to set
+   `SCHED_FIFO` at priority 50 for its own thread, initializes its thread-local
+   `FrameRegistry`, installs the registry pointer in thread-local storage, and
+   prepares each pipeline runner. `SCHED_FIFO` failure is logged and the worker
+   continues with its existing scheduling policy.
+2. **Execution loop.** The worker runs its assigned pipelines synchronously on a
+   `spawn_blocking` thread. On each loop it checks the global shutdown signal,
+   optionally checks one-shot generator completion, drains incoming control events,
+   and schedules each non-retired pipeline. One-shot mode ends a worker when it has
+   at least one generator, all generators have finished, and no runner has a
+   pending retry node.
+3. **Teardown.** On shutdown, the worker clears the thread-local registry pointer
+   before dropping its runners (which releases socket resources), sleeps 50 ms to
+   let the driver's asynchronous AF_XDP cleanup run, drops the `FrameRegistry`,
+   restores `SCHED_OTHER` on its thread, and increments `workers_completed`.
 
-The worker acts as the persistent host for one or more pipelines. Its lifecycle is tied to the physical allocation of resources.
+## Pipeline lifecycle
 
-*    Initialization: The worker thread spawns, sets its CPU core affinity, and initializes its thread-local FrameRegistry. It receives exclusive ownership of the XSocketRx and XSocketTx components required for its assigned pipelines.
+`PipelineLifecycle` is the typed `desired_state` value: `Running { delay_ms }`,
+`Paused`, or `Stopping`. The pipeline-level `desired_state` is published in
+`HotPipelineConfig`; `poll_frequency` is sampled at timer boundaries.
 
-*    Execution Loop: The worker enters an infinite polling loop. It iterates over its assigned pipelines, checking their current operational state via the arc-swap RCU configuration.
+* **Running.** `PipelineRunner::run_iteration()` performs the normal data-plane
+  pass: it polls entry-point source nodes, routes batches through the DAG, retries
+  a blocked TX node at the start of an iteration when one is pending, polls timers
+  and control events at timer boundaries, and updates runner statistics.
+* **Paused.** A paused runner returns `(0, 0, false)` immediately. It does not
+  poll timers or drain its control queue, drain completion rings, or process
+  return items. If the paused configuration carries `startup_delay_ms`, the runner
+  schedules `delayed_start_at` once, and transitions itself to
+  `Running { delay_ms: None }` with both delay fields cleared when the deadline
+  passes. A `Running { delay_ms: Some(ms) }` target is represented during startup
+  and live reconciliation as `Paused` with `startup_delay_ms`; a plain `Paused`
+  target has no deadline. Without a deadline, the runner remains paused until a
+  new configuration changes it.
+* **Stopping.** The pipeline runner does not treat `Stopping` differently from a
+  normal iteration in `run_iteration()`. Stopping a pipeline instance is requested
+  explicitly through a `StopPipeline` control event targeting that instance or by
+  a WasmEngine guest stop flag checked at a timer boundary. The pipeline-level
+  `Stopping` state is also mapped to node operational-state payload `0` during
+  startup/live reconciliation, where node `desired_state` maps `Running` to
+  payload `1` and `Paused`/`Stopping` to payload `0`.
 
-*    Global Teardown: Upon receiving a global shutdown signal, the worker breaks the loop. It must explicitly clear the thread-local FrameRegistry pointer, drop the pipeline runners (releasing the xsk hardware rings), yield to the kernel for driver cleanup, and finally drop the FrameRegistry.
+### Retirement
 
-The Pipeline Lifecycle (Managed by the Worker)
+A stop request is drained at a timer boundary inside `run_iteration()`. On the
+next worker-loop iteration, `stop_requested()` causes the runner to be marked
+retired:
 
-The pipeline lifecycle dictates how the worker interacts with the DAG and the AF_XDP rings on any given iteration. The state transitions are pushed via the control plane and read atomically by the worker.
+* Its statistics are reported once to the pipeline-stop aggregator; the worker
+  does not print them again at shutdown.
+* For each WasmEngine node, the worker flushes the plugin's latest telemetry
+  counters into shared atomic telemetry and sets its telemetry active flag to
+  false. This makes the retired runner's final cumulative counters (for example
+  `packets_inspected`) visible and prevents stale active-run metrics afterward.
+* The retired runner is skipped by all later scheduling iterations and is excluded
+  from the final shutdown statistics collection.
 
-* Running: The worker executes the standard fast-path. It allocates frames, replenishes the Fill ring, drains the RX ring, traverses the node graph, pushes to the TX ring, and drains the Completion ring. 
-* Paused: The pipeline is active but suspended. The worker stops draining the RX ring and skips graph traversal. Crucially, the worker must continue draining the Completion ring and processing SystemBus returns. If a paused pipeline ignores returns, it will starve the FrameRegistry of other active workers sharing the same UMEM.
-* Stopping: The pipeline begins graceful termination. The worker stops replenishing the Fill ring but continues to drain the RX, TX, and Completion rings until no frames are left in flight. Once the rings are empty, the pipeline is safely removed from the worker's rotation.
+### Frame returns and completions
 
-Code Implementation Strategy
+The worker loop does not call `frame_registry.process_returns()` unconditionally
+on every iteration. Frame return processing occurs through two paths:
 
-Below is a representation of how the worker loop should evaluate pipeline states. Notice that system-level frame maintenance happens regardless of the pipeline's individual state.
+* `BatchRxNode` calls `process_returns()` every 256 receive calls, or sooner when
+  any active partition's free stash falls below its `reserve`.
+* After a pipeline returns a full batch, the worker's greedy-drain path calls
+  `process_returns()` before rerunning the pipeline.
 
-    loop {
-        // - Check global shutdown signal
-        if shutdown.load(Ordering::Acquire) {
-        break;
-        }
-    
-        // - Process cross-worker frame returns from the SystemBus
-        // - This must happen continuously so paused pipelines do not starve others
-        frame_registry.process_returns();
-    
-        for runner in &mut runners {
-            // - Load the hot configuration atomically
-            let config = runner.pipeline_rcu.load();
-            
-            match config.lifecycle {
-                PipelineLifecycle::Running => {
-                    // - Execute full data-plane traversal
-                    // - Replenish Fill ring
-                    // - Drain RX ring
-                    // - Process DAG
-                    // - Flush TX ring
-                    let (packets, _status) = runner.run_iteration();
-                    
-                    // - Drain Completion ring and return frames
-                    runner.drain_completions();
-                },
-                PipelineLifecycle::Paused => {
-                    // - Skip RX drain and DAG traversal
-                    // - Keep Completion ring drained to free locked frames
-                    runner.drain_completions();
-                },
-                PipelineLifecycle::Stopping => {
-                    // - Execute flush sequence
-                    // - Do not replenish Fill ring
-                    // - Drain all remaining in-flight frames from RX and TX
-                    runner.execute_flush_sequence();
-                    
-                    // - Mark runner for removal if completely flushed
-                }
-            }
-        }
-    }
+TX completion draining is performed by TX node code during its own iteration. A
+paused runner therefore does not service its completion ring or return queue while
+paused; active RX/TX paths and the greedy-drain path perform the returns that are
+needed by the running work.
 
+## Scheduling and idle behavior
 
+The worker loop schedules pipelines as follows:
 
-To address idle CPU power consumption without breaking the lock-free, statically partitioned architecture of the dataplane, the worker threads must implement an adaptive polling strategy. Because AF_XDP relies on busy-polling by default, a naive loop {} will consume 100% of the pinned CPU core even when no packets are arriving.
+* **Control forwarding.** At the start of each loop the worker drains its control
+  receiver with `try_recv()` and clones each event into every runner's bounded
+  control sender. Runners drain their own queue only at timer boundaries.
+* **Greedy drain.** When a pipeline processes packets or timer work, its idle
+  streak and skip counter reset. If it returned a full batch, the worker reruns it
+  up to `MAX_CONSECUTIVE_BURSTS = 8` total bursts, calling
+  `process_returns()` between bursts. This reduces hardware drops without waiting
+  for the next outer-loop iteration.
+* **Timer pipelines.** A pipeline with timer nodes resets its idle streak and skip
+  counter even when no timer is due, and emits a `spin_loop()` hint. Timer
+  pipelines remain eligible on every loop so their next deadline is observed
+  without exponential scheduling jitter.
+* **Empty pipelines.** A non-timer pipeline with no work increments its idle
+  streak and receives an exponential skip penalty of
+  `1 << min(idle_streak, 9)`, capped at `MAX_SKIP_PENALTY = 512` iterations. The
+  worker decrements that skip counter and skips the runner until it reaches zero.
+* **Backoff.** The worker uses per-pipeline skip counters and `spin_loop()` hints.
+  The older global CPU-backoff block (spin/yield phases) is commented out and is
+  not active. There is no micro-sleep or `XDP_USE_NEED_WAKEUP` poll/block path in
+  this worker loop.
+* **Retirement check.** Before scheduling a runner, the worker checks
+  `stop_requested()` and retires it as described above.
 
-Here is the architectural approach to reduce power consumption while maintaining the static worker model.
-Multi-Stage Adaptive Backoff
+## Scheduling policy and CPU frequency
 
-The execution loop of the worker must track consecutive iterations where no work was performed (no packets received, no timers fired, no control events processed). As the idle streak grows, the worker progressively yields execution resources.
-
-*    Active Polling: When traffic is flowing, the loop runs unhindered. If a pipeline processes a full batch, the loop immediately repeats to drain the hardware ring as fast as possible.
-
-*    Spin Loop Hinting: After a small threshold of empty iterations, the loop executes std::hint::spin_loop(). This emits a specific instruction (e.g., PAUSE on x86) that reduces the core's power consumption and thermal output without yielding the thread context to the operating system scheduler.
-
-*    OS Yielding: If the idle streak continues, the loop executes std::thread::yield_now(). This explicitly hands control back to the Linux scheduler, allowing the CPU core to transition into a lower C-state (power state) if no other tasks are runnable.
-
-*    Micro-Sleeping: For prolonged idle periods, the thread can execute std::thread::sleep(std::time::Duration::from_micros(X)). This puts the thread to sleep, drastically reducing power consumption. The sleep duration must be carefully bounded to match your maximum acceptable latency tolerance upon the arrival of the next packet.
-
-AF_XDP Wakeup Semantics
-
-If power efficiency is a critical design goal, the AF_XDP socket configuration should leverage the XDP_USE_NEED_WAKEUP flag.
-
-When this flag is enabled during socket creation, the kernel and the driver coordinate to avoid unnecessary wakes. If the RX ring is empty, the userspace thread can block using the standard poll() or epoll() system calls on the socket's file descriptor. The kernel will only wake the thread when new packets are placed in the RX ring.
-
-This sacrifices absolute peak microsecond latency (due to the syscall and context switch overhead to wake the thread) in exchange for near-zero CPU utilization during idle periods.
-Interaction with Pipeline Lifecycle
-
-The adaptive backoff must integrate tightly with the PipelineLifecycle and the SystemBus.
-
-*    Paused State Optimization: If all pipelines assigned to a worker transition to PipelineLifecycle::Paused, the worker knows no fast-path RX polling or DAG traversal is required. The worker can immediately transition into a deep micro-sleeping state.
-
-*    SystemBus Maintenance: During any backoff, yield, or sleep state, the worker must guarantee it periodically wakes to execute frame_registry.process_returns() and drain the TX Completion rings. Failing to do this during a low-power state will strand frame ownership and starve the SystemBus, causing active workers to exhaust their UMEM partitions.
-
-*    State Transitions: The worker must check the RCU configuration (pipeline_rcu.load()) immediately upon waking from a sleep or yield to detect if a pipeline has transitioned from Paused back to Running, or if a shutdown event has been triggered.
+Workers attempt `SCHED_FIFO` priority 50 after pinning to their core, keeping that
+priority below kernel/IRQ real-time priorities. At teardown, the worker restores
+`SCHED_OTHER` so reused blocking-pool threads do not inherit a real-time policy.
+The core frequency setting is applied at startup: `turbo = false` sets the core's
+minimum and maximum scaling frequency to its base frequency; `turbo = true`
+restores the limits from the CPU's `cpuinfo_min_freq` and `cpuinfo_max_freq`.

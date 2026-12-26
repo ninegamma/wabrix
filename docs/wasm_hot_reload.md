@@ -19,6 +19,7 @@ place. For live updates, putting it in `hot_args` makes its role clear:
 
 ```toml
 schema_version = 1
+[wabrix]
 [pipelines.reload_demo]
 workers = [0]
 [pipelines.reload_demo.nodes."filter"]
@@ -35,6 +36,8 @@ then change the configured path and apply the target configuration:
 
 ```toml
 schema_version = 1
+[wabrix]
+# Unchanged pipeline and node tables omitted.
 [pipelines.reload_demo.nodes."filter".hot_args]
 wasm_file_path = "/opt/wabrix/policies/filter-v2.wasm"
 ```
@@ -54,8 +57,10 @@ compiled component when that path is loaded again.
 
 1. **Reconcile configuration.** The control plane identifies the changed
    `wasm_file_path` and sends an update event to the matching `WasmEngine` node
-   on each worker. Structural changes such as node, route, or worker changes
-   still require a full pipeline restart.
+   on each worker. Detected structural changes such as node, pipeline, or worker
+   changes trigger a full restart. Reconciliation does not compare routes, so a
+   route change is not detected by live `apply` and requires an offline restart or
+   manual full restart to take effect.
 2. **Stage a candidate.** Each worker starts a background reload thread. It
    reads and compiles or loads the component, creates a new Wasmtime instance,
    and calls the component's `init-data` function. The active runtime continues

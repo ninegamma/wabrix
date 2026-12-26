@@ -1,66 +1,78 @@
 # XDP Packet Headroom and UMEM Frame Headroom
 
-**XDP_PACKET_HEADROOM** and **UMEM Frame Headroom** refer to the same functional concept—reserved memory space immediately preceding a packet's payload—but they are governed by different layers of the Linux networking stack and serve slightly different primary actors (the eBPF program vs. the user-space application).
+`XDP_PACKET_HEADROOM` and UMEM frame headroom refer to reserved memory immediately
+before a packet's payload, but they are governed by different layers: the eBPF
+program in the kernel and the user-space AF_XDP application.
 
-Here is how they break down and interact:
+## XDP_PACKET_HEADROOM (kernel/eBPF perspective)
 
-## XDP_PACKET_HEADROOM (Kernel/eBPF Perspective)
+* A kernel concept describing the space NIC drivers reserve before packet data in
+  an XDP buffer (the standard macro is typically 256 bytes).
+* It gives an XDP program safe space before packet data for helpers such as
+  `bpf_xdp_adjust_head()` when prepending headers.
+* It spans from `xdp->data_hard_start` to `xdp->data`.
 
-* **Definition:** A kernel macro (typically 256 bytes) defining the standard amount of space NIC drivers must reserve before the start of a packet buffer when allocating memory for XDP.
-* **Purpose:** It guarantees that an eBPF XDP program running in the kernel has safe, pre-allocated memory to prepend headers (e.g., adding VLAN tags, VXLAN, or IPsec encapsulation) using the `bpf_xdp_adjust_head()` helper.
-* **Boundaries:** It represents the space between `xdp->data_hard_start` (the absolute beginning of the memory buffer) and `xdp->data` (the start of the actual packet MAC header).
+## UMEM frame headroom (AF_XDP user-space perspective)
 
-## UMEM Frame Headroom (AF_XDP User-Space Perspective)
+* Configured per UMEM as `head_room` in `[wabrix.umem]`, passed to the kernel via
+  `xdp_umem_reg` (`setsockopt` with `XDP_UMEM_REG`).
+* It reserves bytes at the start of every UMEM frame. User-space code can use this
+  space to prepend headers or reserve metadata adjacent to packet data.
+* Wabrix validates that `head_room < frame_size`; the default is 128 bytes.
 
-* **Definition:** A user-configurable value passed to the kernel during socket setup via the `xdp_umem_reg` struct (`setsockopt` with `XDP_UMEM_REG`).
-* **Purpose:** It reserves space at the start of every chunk within your UMEM. In user-space, this allows a custom data plane to prepend headers before transmitting a packet out of the Tx ring, or to store custom application-level metadata alongside the packet.
+## Intersection in zero-copy mode
 
-## The Intersection in Zero-Copy (ZC) Mode
+In zero-copy AF_XDP, the NIC DMA writes incoming packets directly into UMEM frames
+instead of allocating `sk_buff` buffers. The UMEM frame is therefore the packet
+buffer seen by both the XDP program and user-space.
 
-When utilizing Zero-Copy AF_XDP (such as with the Intel `ice` driver), the kernel bypasses `sk_buff` allocations. The NIC's DMA engine writes the incoming packet *directly* into your user-space UMEM frames. Because the UMEM frame is the only memory buffer that exists for the packet, the two headrooms become physically linked.
-
-| Concept | Who Uses It | How it is Applied in AF_XDP Zero-Copy |
+| Concept | User | Role in AF_XDP zero-copy |
 | --- | --- | --- |
-| **UMEM Headroom** | User-Space | Defines the physical offset from the start of the UMEM chunk to where the NIC DMA will write the packet. |
-| **XDP Headroom** | eBPF Program | Maps directly into the UMEM headroom. The eBPF program executes on the UMEM frame before it reaches user-space. |
+| UMEM headroom | User-space | Physical offset from the UMEM frame start to where packet data begins. |
+| XDP headroom | eBPF program | Maps into the UMEM headroom available to the XDP program before packet data. |
 
-### How they interact dynamically
+The dynamic interaction is:
 
-1. **NIC DMA:** The network card receives a packet and places it into a UMEM frame. It offsets the packet payload by the configured **UMEM Frame Headroom**.
-2. **eBPF Execution:** The XDP program intercepts the packet. To the XDP program, `xdp->data_hard_start` points to the start of the UMEM frame, and `xdp->data` points to the payload. The space between them is the UMEM headroom, which the eBPF program treats as its available `XDP_PACKET_HEADROOM`.
-3. **Kernel Modification:** If your eBPF program calls `bpf_xdp_adjust_head()` to push headers, it consumes a portion of this UMEM headroom.
-4. **User-Space Handoff:** When the packet arrives in the Rx ring, the descriptor's `addr` value will reflect the exact offset where the payload now begins. If the eBPF program prepended 20 bytes, the `addr` will be 20 bytes closer to the start of the UMEM frame than the original UMEM headroom boundary.
+1. The NIC writes packet data into a UMEM frame at the configured headroom offset.
+2. The XDP program sees `xdp->data_hard_start` at the frame start and `xdp->data` at
+   the packet payload; the intervening UMEM headroom is available for helpers.
+3. If the program calls `bpf_xdp_adjust_head()` to prepend bytes, it consumes part
+   of that headroom and the descriptor address moves accordingly.
+4. User-space receives the descriptor with its current `addr`, which reflects any
+   XDP adjustment.
 
-## Constraint Warning
+If UMEM headroom is zero, an attempt to prepend headers with
+`bpf_xdp_adjust_head()` fails and drops the packet. Wabrix also needs sufficient
+headroom when RX metadata is enabled: the XDP program reserves 8 bytes immediately
+before packet data.
 
-When configuring high-performance data planes, your UMEM headroom must be large enough to satisfy both the kernel's XDP assumptions and your user-space requirements. If you set the UMEM headroom to 0 to save space, any attempt by an eBPF program to use `bpf_xdp_adjust_head()` to encapsulate a packet will fail and drop the packet, as `xdp->data` is already at `xdp->data_hard_start`.
+## RX metadata headroom
 
-## Tx Metadata Headroom
+When an interface requests hardware RX timestamps (`rx_timestamp = true`),
+Wabrix attempts to load the device-bound `xdp_dispatch` XDP program with
+`BPF_F_XDP_DEV_BOUND_ONLY`. The program reserves an 8-byte `struct rx_metadata`
+containing a `u64` timestamp immediately before packet data using
+`bpf_xdp_adjust_meta(ctx, -8)`, calls `bpf_xdp_metadata_rx_timestamp()`, and then
+redirects the packet. If the program cannot reserve the space it returns
+`XDP_ABORTED`.
 
-**`tx_metadata_len`** is a Tx-specific configuration that carves out a standardized, fixed-size metadata block from the **UMEM Frame Headroom** immediately preceding the outgoing packet payload.
+If the driver/kernel cannot load the RX metadata kfunc, Wabrix logs a warning and
+loads `xdp_dispatch_fallback`, which redirects without reserving metadata. Startup
+also disables `rx_timestamp` for that interface. The RX node checks that the
+descriptor address has at least 8 bytes of frame headroom before reading the
+hardware timestamp at `addr - 8`; when hardware metadata is unavailable or absent,
+it writes the RX TSC timestamp to the configured packet metadata field instead.
 
-While `XDP_PACKET_HEADROOM` is primarily used by the kernel and eBPF on the **Rx** side to prepend headers, `tx_metadata_len` exists for user-space to communicate hardware offload requests (such as checksum calculation or timestamp recording) to the NIC driver on the **Tx** side.
+## TX metadata is not implemented
 
-### Memory Layout in a Zero-Copy UMEM Chunk
+Wabrix has no `tx_metadata_len` configuration field and does not set
+`XDP_UMEM_TX_METADATA_LEN` during UMEM/socket registration. It does not populate
+`struct xsk_tx_metadata` or request hardware TX checksum calculation or timestamp
+recording through AF_XDP TX metadata. Consequently, there is no TX metadata block
+carved out of UMEM frame headroom in this implementation.
 
-```text
-+-----------------------------------------------------------------------------------+
-|                                 UMEM Chunk (e.g., 4096 bytes)                     |
-+-----------------------------------------------------------------------------------+
-|               UMEM Frame Headroom                  |                              |
-|----------------------------------+-----------------|                              |
-| XDP_PACKET_HEADROOM (Unused Tx)  | tx_metadata_len | Packet Payload (MAC/IP/TCP)  |
-+----------------------------------+-----------------+------------------------------+
-```
-
-### How the Concepts Intersect
-
-* **Location:** The metadata block, represented in C as `struct xsk_tx_metadata`, sits at the end of the UMEM Frame Headroom, directly before the packet payload.
-* **Fixed Size:** Unlike Rx metadata, which an eBPF program can size dynamically per packet, `tx_metadata_len` is declared once during socket initialization through the `XDP_UMEM_TX_METADATA_LEN` flag in `xdp_umem_reg`. The length remains identical for every socket sharing that UMEM.
-* **The Buffer Sharing Catch:** High-performance data planes often recycle the same UMEM frames from the Rx ring directly into the Tx ring. The total configured UMEM Frame Headroom must therefore be large enough to contain both the `XDP_PACKET_HEADROOM` required by the kernel eBPF program and the `tx_metadata_len` required for Tx offloads.
-
-### Practical Application for TCP Data Planes
-
-For a high-throughput TCP data plane such as wabrix running on an Intel 25G NIC with the `ice` driver, software TCP checksum calculation can be a significant CPU cost.
-
-By configuring `tx_metadata_len = sizeof(struct xsk_tx_metadata)` during UMEM registration, the application reserves space for this metadata. Before transmitting a batch of TCP packets, a Rust application can populate the `xsk_tx_metadata` structure immediately before the packet payload and set the flags required for hardware checksum offload. When the packet reaches the `ice` driver on a kernel supporting this metadata path, the driver can ask the E830 NIC to calculate and insert the TCP checksum in hardware, reducing user-space CPU overhead.
+Hardware TX checksum offload is controlled separately through the interface's
+`checksum_offload` setting. Interface setup applies
+`ethtool -K <interface-or-veth-peer> tx on|off`, defaulting to off when omitted.
+This ethtool setting is distinct from per-packet AF_XDP TX metadata; Wabrix does
+not attach TX metadata to outgoing frames.

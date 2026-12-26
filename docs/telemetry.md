@@ -1,21 +1,184 @@
 # Wabrix Telemetry Architecture
 
-To process millions of packets per second, the core AF_XDP worker threads cannot afford to pause, allocate memory, or format data for user interfaces. They need to increment a number in a fraction of a nanosecond and move on.
+The data plane increments cache-padded atomic counters while processing packets;
+the asynchronous control plane aggregates those counters, computes rates, and
+publishes snapshots. Telemetry does not pause worker threads or allocate memory
+on the packet path.
 
-The telemetry system bridges this ultra-fast "data plane" with the much slower "management plane" (the UI or Prometheus) using three specific structures.
+## 1. `TelemetryMetrics` — fast-path metrics
 
-## 1. `TelemetryMetrics` (The Fast-Path Pointers)
+`TelemetryMetrics` is the shared record registered for a node instance. It
+contains:
 
-`TelemetryMetrics` is the internal link directly to the high-performance worker threads.
+* `node_id`, later replaced with the fully qualified
+  `<pipeline>/<node>` label by `TelemetryRegistry::register_metrics`.
+* `counter_names` behind a `RwLock<Vec<String>>`, plus `counters_pkts` and
+  `counters_bytes`, each a `Vec<Arc<CachePadded<AtomicU64>>>`.
+* Optional `active_flag` (`Arc<AtomicBool>`) to explicitly signal whether the run
+  is active, and optional `force_sync_flag` to request an out-of-band plugin
+  telemetry poll.
+* `histograms`: named `NamedHistogramMetrics` records backed by shared atomic
+  buckets, sum, count, and a readiness flag.
+
+Native nodes and Wasm plugins keep the same atomic pointers they register in
+`TelemetryRegistry`. Workers only update those atomics on the fast path; the
+background task performs the aggregation and formatting.
+
+## 2. `TelemetryRegistry` — central registry
+
+`TelemetryRegistry` is a `Vec<TelemetryMetrics>` shared through `Arc`. During
+system construction each node registers its metrics. Multiple workers running the
+same logical pipeline/node register entries with the same qualified `node_id`.
+
+## 3. `TMLiveStats` — broadcast snapshot
+
+`TMLiveStats` is a serializable snapshot (also exporting TypeScript bindings) with
+standard integer values:
+
+```text
+tmstats_name, counter_names,
+counters_pkts, counters_bytes,
+rates_pkts, rates_bytes,
+is_active_run, histograms
+```
+
+`spawn_pipeline_telemetry` broadcasts `TMLiveStats` through a Tokio broadcast
+channel. In this repository the channel is consumed only by the Prometheus exporter
+at `http://0.0.0.0:9090/metrics`; there is no CLI telemetry subscriber, WebSocket
+server, or React UI.
+
+## Pipeline telemetry cadence and aggregation
+
+1. At startup the task sets every node's `force_sync_flag`, waits 10 ms, and
+   records an initial counter baseline so the first broadcast can report a real
+   rate.
+2. The first broadcast follows a 250 ms settle sleep plus a 10 ms sync wait.
+   Subsequent intervals sleep 990 ms before the sync wait, giving an approximately
+   one-second cadence. Before each sample it requests `force_sync`, waits 10 ms,
+   aggregates the registry, computes per-counter packet and byte rates from the
+   previous sample, stores the new baseline, and broadcasts each node's snapshot.
+3. Entries with the same `node_id` are aggregated. The first entry supplies the
+   counter-name order; packet and byte counters are summed across workers, except
+   `max_delay_us_5s`, which takes the maximum value. `active_flag` is
+   OR-aggregated when present (`Some(true)` wins); if no entry has a flag,
+   `is_active_run` falls back to whether any packet counter is greater than zero.
+4. Histograms with the same name and bucket length are summed across workers. A
+   histogram with a different bucket length logs a warning and is ignored.
+
+## Prometheus exporter
+
+`spawn_metrics_server` listens on port 9090 and serves `/metrics`. It registers
+these gauge vectors:
+
+* `wabrix_packets_total` with labels `tmstats_name` and `data_label`
+* `wabrix_bytes_total` with labels `tmstats_name` and `data_label`
+* `wabrix_packets_per_second` with labels `tmstats_name` and `data_label`
+* `wabrix_bytes_per_second` with labels `tmstats_name` and `data_label`
+* `wabrix_inspector_max_delay_us_5s` with label `tmstats_name`
+
+For each active snapshot, the exporter sets the packet/byte/rate gauges from the
+matching counter index. `max_delay_us_5s` is written to the dedicated
+`wabrix_inspector_max_delay_us_5s` gauge instead of the generic vectors.
+
+For an inactive run (`is_active_run == false`):
+
+* `wabrix_inspector_max_delay_us_5s` is removed for that `tmstats_name`.
+* The generic gauge series are removed for every counter label except
+  `packets_inspected`.
+* `packets_inspected` is retained and refreshed so its final flushed value stays
+  visible after the run ends.
+* Histogram snapshots are kept and refreshed on every broadcast, active or
+  inactive. A retired runner flushes its final plugin telemetry before stopping.
+  Snapshots are also retained if a broadcast carries an empty `histograms` list
+  (for example NIC telemetry).
+
+### Histogram gauges
+
+Histogram snapshots are appended to the `/metrics` response at scrape time as
+gauges, not as Prometheus histograms:
+
+* `wabrix_histogram_bucket_count{tmstats_name,histogram,bucket}` — sample count
+  in each disjoint bucket; `bucket` is the zero-based bucket index.
+* `wabrix_histogram_sum{tmstats_name,histogram}` — cumulative sample sum.
+* `wabrix_histogram_count{tmstats_name,histogram}` — total sample count.
+
+There is no `wabrix_packet_delay_seconds` or
+`wabrix_packet_delay_microseconds_bucket_count` metric in the current exporter.
+To inspect the inspector's delay distribution, query
+`wabrix_histogram_bucket_count{tmstats_name="...",histogram="delay"}` or rate its
+bucket counts.
+
+## Inspector telemetry
+
+The `inspector_engine` plugin reports eight counters and one histogram named
+`delay`:
+
+1. `packets_inspected`
+2. `bytes_inspected`
+3. `unexpected`
+4. `sequence_packets`
+5. `sequence_missing`
+6. `sequence_out_of_sequence`
+7. `sequence_malformed`
+8. `max_delay_us_5s`
+
+`max_delay_us_5s` is the maximum delay observed across the latest five telemetry
+intervals. Bypass mode skips inspection and does not increment
+`packets_inspected` or `bytes_inspected`.
+
+The delay histogram uses fixed 10 µs bins through 1 ms plus an overflow bucket for
+delays greater than 1 ms: 100 finite buckets plus the overflow bucket, for 101
+disjoint buckets (`MAX_HISTOGRAM_BUCKETS`). Each sample is stored in exactly one
+bucket. The histogram also reports cumulative delay sum in microseconds and sample
+count.
+
+The packet-engine WIT interface returns counters as `counter(u64)` entries in the
+declared order and the histogram as a `hist(histogram)` value. The Wasm host
+stores the latest structured snapshot in shared atomics. Telemetry polling
+processes idle polls as well, so the last histogram remains available while the
+node is not processing packets. The background task sums snapshots from workers
+with the same node label.
+
+## NIC telemetry
+
+NIC telemetry is started only for interfaces whose driver is `ice` or `mlx5_core`.
+It reads statistics in-process through `SIOCETHTOOL` every second rather than
+forking `ethtool`. The exported snapshot uses:
+
+```text
+rx_uc_pkts, rx_mc_pkts, rx_bc_pkts,
+sw_drops, hw_drops,
+tx_uc_pkts, tx_mc_pkts, tx_bc_pkts
+```
+
+Its `counters_bytes`, `rates_pkts`, and `rates_bytes` vectors are empty, and its
+`histograms` vector is empty. `is_active_run` is the burst state.
+
+Activity is detected from userspace pipeline telemetry (`active_flag` or growth in
+summed packet counters) and from NIC counter deltas. On activity the exporter
+accumulates burst deltas into the eight counters. Once `idle_ticks` exceeds 50
+(~500 ms of idle polls), the burst ends; broadcasts occur while `in_run` is true
+or `idle_ticks <= 50`.
+
+Driver counter mappings:
+
+* `ice`: `rx_unicast`, `rx_multicast`, `rx_broadcast`, `rx_dropped` (`sw_drops`),
+  `rx_dropped.nic` (`hw_drops`), `tx_unicast`, `tx_multicast`, `tx_broadcast`.
+* `mlx5_core`: `rx_vport_unicast_packets`, `rx_vport_multicast_packets`,
+  `rx_vport_broadcast_packets`; `sw_drops` sums `rx_out_of_buffer`,
+  `rx_xsk_xdp_drop`, and `rx_xsk_oversize_pkts_sw_drop`; `hw_drops` is
+  `rx_discards_phy`; TX uses `tx_vport_unicast_packets`,
+  `tx_vport_multicast_packets`, and `tx_vport_broadcast_packets`.
+
+Other drivers skip NIC telemetry and log a debug message.
 
 ## Runtime diagnostics
 
-The optional `runtime-diagnostics` feature provides timer-path diagnostics for
-the generator engine. It reports the number of `process_timers()` calls,
-rate-weighted timer cycles credited, requested and available frames, cap-hit
-counts, maximum available frames, first and last timer TSC values, the final
-cycle accumulator, and available/final-frame histograms when a generation run
-completes.
+The optional `runtime-diagnostics` feature provides timer-path diagnostics for the
+generator engine. It reports the number of `process_timers()` calls, rate-weighted
+timer cycles credited, requested and available frames, cap-hit counts, maximum
+available frames, first and last timer TSC values, the final cycle accumulator,
+and available/final-frame histograms when a generation run completes.
 
 The host `wabrix_wasm` crate exposes a matching `runtime-diagnostics` feature
 through `wabrix_lib` and the `wabrix` binary. When enabled, it logs final timer
@@ -31,70 +194,3 @@ cargo build -p wabrix --release --features "wasm,runtime-diagnostics"
 Enable the extended generator-plugin completion log separately with
 `--features runtime-diagnostics` when building `generator_engine` for
 `wasm32-wasip2`.
-
-Notice that it doesn't hold standard numbers (`u64`); instead, it holds `Arc<AtomicU64>`.
-* **What it is:** A collection of thread-safe memory pointers.
-* **How it's used:** When a Wasm plugin or native node is created, it allocates an `AtomicU64` counter. It keeps one pointer for itself (to increment during packet processing) and gives a clone of that pointer to `TelemetryMetrics`.
-* **The Goal:** Absolute zero-cost telemetry. The worker thread just updates memory atomically. It never locks, and it never talks to the UI.
-
-## 2. `TelemetryRegistry` (The Central Hub)
-
-Because Wabrix is multi-threaded, there might be 4 different CPU cores all running the same `tcp_engine` plugin.
-
-* **What it is:** A simple repository (a `Vec`) that stores all the `TelemetryMetrics` from every worker thread across the entire system.
-* **How it's used:** During system initialization, every worker registers its atomic counters here.
-* **The Goal:** It acts as the single source of truth for the background telemetry thread. Instead of the telemetry thread trying to query individual workers (which would cause lock contention), it just iterates over this registry.
-
-## 3. `TMLiveStats` (The Public Snapshot)
-
-While `TelemetryMetrics` is raw, live memory, `TMLiveStats` is a fixed, serialized snapshot of that memory at a specific point in time.
-
-* **What it is:** A standard struct heavily decorated with Serde macros (`#[derive(Serialize)]`) and TypeScript bindings (`#[ts(export_to = "...")]`). It holds standard integers (`u64`).
-* **How it's used:** The background slow-path task (`spawn_pipeline_telemetry`) wakes up every ~1 second. It looks at the `TelemetryRegistry`, reads all the atomic counters, aggregates the totals from all the different CPU cores, and calculates the **rates** (Packets Per Second / Bytes Per Second) by comparing the new numbers against the previous second's numbers.
-* **The Goal:** This is the finalized, human-readable data packet. It is packaged up and broadcasted over the `telemetry_tx` channel to be converted into JSON for your React UI or formatted for your Prometheus exporter.
-
-## Summary of the Flow
-
-1. **Setup:** Workers register their `AtomicU64` pointers in the `TelemetryRegistry`.
-2. **Execution:** Workers process packets at line-rate, incrementing their atomic counters.
-3. **Polling:** Every second, a background thread reads the `TelemetryRegistry`.
-4. **Formatting:** The background thread calculates the speeds (PPS/BPS), packages the results into a `TMLiveStats` snapshot, and broadcasts it to the outside world.
-
-## Inspector engine plugin packet delay histogram
-
-The inspector records packet delays in fixed 10 µs bins on the packet path. The
-finite bins have upper bounds from 10 µs through 1 ms, followed by an overflow
-bin for delays greater than 1 ms. The bins are disjoint counts: a sample is
-stored in exactly one bin. The inspector also reports the cumulative delay sum
-in microseconds.
-
-The packet-engine WIT interface returns a list of `telemetry-metric` values.
-Existing counters are returned as `counter(u64)` entries in their configured
-order. The inspector returns its five counters followed by a `hist(histogram)`
-value containing the delay sum, sample count, and 101 disjoint bucket counts.
-The WASM host stores the latest structured snapshot. Idle telemetry polls
-process it too, so the last histogram remains available while the node is not
-processing packets. The telemetry task adds snapshots from all workers with
-the same node name.
-
-The Prometheus exporter exposes the snapshot in two forms:
-
-* `wabrix_packet_delay_seconds` is a standard cumulative Prometheus histogram.
-  Its finite `*_bucket` values include all bins up to the `le` boundary, and
-  its `+Inf` bucket is the total sample count. The `*_sum` and `*_count`
-  metrics are also exported.
-* `wabrix_packet_delay_microseconds_bucket_count` is a gauge containing the
-  original disjoint bin counts. Its `le_us` label identifies the upper bound;
-  `le_us="+Inf"` contains only the overflow bin. Use this metric for a bar
-  chart of the individual bins.
-
-Use this query in a Grafana Heatmap panel to plot the per-second distribution:
-
-```promql
-sum by (le) (rate(wabrix_packet_delay_seconds_bucket[1m]))
-```
-
-Set the panel unit to seconds; each bucket boundary is 10 µs apart. The
-`wabrix_packet_delay_seconds_sum` and
-`wabrix_packet_delay_seconds_count` report the cumulative delay sum and sample
-count for each `tmstats_name`.

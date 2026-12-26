@@ -127,6 +127,7 @@ table key, so it is not repeated inside the declaration:
 
 ```toml
 schema_version = 1
+[wabrix]
 [pipelines.metadata_demo]
 workers = [0]
 [pipelines.metadata_demo.nodes."inspector"]

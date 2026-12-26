@@ -1,13 +1,24 @@
 # Changelog
 
-## [0.8.0] - Unreleased
+## [0.8.0] - 2026-12-26
 
 ### Added
 
-- Added configurable packet metadata declarations, pipeline-level cache
-  allocation, and typed bindings for Wasm nodes.
-- Added hardware RX timestamp metadata with a TSC fallback, and environment
-  variable expansion for node argument paths ending in `_file_path`.
+- Configurable packet metadata declarations, pipeline-level cache allocation,
+  and typed bindings for Wasm nodes.
+- Hardware RX timestamp metadata with a TSC fallback, and environment variable
+  expansion for node argument paths ending in `_file_path`.
+- Per-XSK TX service selection (`sendto` or `poll`) and optional
+  `tx_inflight_limit` for NAPI busy-poll mappings, with bounded AF_XDP TX
+  servicing and cooperative retain/retry of unsent batches.
+- Temporary NAPI busy-poll sysctl configuration and restoration around
+  dataplane runs, including per-interface `gro_flush_timeout` and
+  `napi_defer_hard_irqs` settings and global `net.core.busy_poll`.
+- MLX5 NIC telemetry counters and MSI-X IRQ discovery while preserving ICE
+  support.
+- Per-instance pipeline addressing `{pipeline}/{instance}[/node][/node_type]`,
+  `StopPipeline` control opcode, stop-with-stats lifecycle, and Wasm
+  engine-control pipeline stop requests.
 
 ### Changed
 
@@ -21,12 +32,43 @@
   TypeScript derives on core types.
 - Updated `xsk-core` to 0.3.x and `zerocopy` to 0.8 from crates.io, and
   adjusted dependency wiring for the standalone `wabrix_api` repository.
+- Unified frame return handling into a single ordered per-worker queue with
+  batched TX-completion tokens, retain commands, and precomputed per-partition
+  free-frame reserves.
+- Split TX processing into dedicated NAPI busy-poll and userspace-ring paths
+  and optimized the NAPI path for steady-state batches.
+- Reduced hot-path overhead with cached pipeline and node metadata, cached
+  generator hot-config lookups, timer-boundary lifecycle sampling, gated RX
+  profiling, consolidated TSC reads, and dead-code pruning.
+- Updated IRQ discovery to use device `msi_irqs` with `/proc/interrupts`
+  fallback, and pinned NAPI busy-poll IRQs to all serving worker cores.
+- Stopped unconditional frame-return draining in the worker loop; returns are
+  processed through RX refill and burst paths instead.
+- Removed legacy timestamp handling from `BatchRx` in favor of metadata
+  bindings.
+- Reduced PDU copy overhead in interface handling.
 
 ### Fixed
 
 - Improved per-partition UMEM refill accounting and RX frame ownership.
 - Validated metadata field alignment, offsets, and validity bits when binding
   metadata, and improved RX metadata accessors.
+- Preserved final cumulative counters and delay histogram snapshots when runs
+  stop, keeping the `packets_inspected` gauge visible and refreshing histograms
+  on inactive broadcasts.
+- Aggregated stop statistics across sibling pipeline instances into one summary
+  and excluded retired instances from the final shutdown summary.
+- Rejected non-positive generator PPS in configuration and hot updates, and
+  clamped per-worker PPS to at least 1.
+
+### Documentation
+
+- Added packet metadata documentation and refreshed README performance results
+  for the 11 Mpps / 10 billion packet Intel E830 run.
+- Updated examples and documentation for the schema version 1 configuration,
+  per-instance control addresses, bounded TX servicing, NAPI behavior, NIC
+  telemetry, lifecycle, headroom, and hot reload, and added metadata and
+  Mellanox generator-to-inspector example configurations.
 
 ## [0.7.0] - 2026-11-08
 

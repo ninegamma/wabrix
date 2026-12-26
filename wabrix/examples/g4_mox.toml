@@ -109,7 +109,7 @@ count = 1
 
 [wabrix.workers."7"]
 core = 9
-turbo = true
+turbo = false
 [wabrix.workers."7".partitions."1"]
 count = 1
 

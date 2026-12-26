@@ -1,39 +1,12 @@
-* test more multi-worker and multi-queue examples
-* implement flow direction
-* implement the bypass logic: e.g
-```toml
-schema_version = 1
-  [pipelines."multi_bridge"]
-  workers = [0, 1]
-  mode = "Bypass"
-  [pipelines."multi_bridge".desired_state]
-  mode = "running"
+# Todo
 
-  [pipelines."multi_bridge".nodes."rx_eth0"]
-  type = "BatchRxNode"
-  routes = ["deep_inspection_engine"]
-  bypass_routes = ["tx_eth1"]
-  queues = [0, 1]
-  [pipelines."multi_bridge".nodes."rx_eth0".args]
-  interface = "eth0"
-
-  [pipelines."multi_bridge".nodes."rx_eth1"]
-  type = "BatchRxNode"
-  routes = ["deep_inspection_engine"]
-  bypass_routes = ["tx_eth0"]
-  queues = [0, 1]
-  [pipelines."multi_bridge".nodes."rx_eth1".args]
-  interface = "eth1"
-
-  [pipelines."multi_bridge".nodes."tx_eth0"]
-  type = "BatchTxNode"
-  queues = [0, 1]
-  [pipelines."multi_bridge".nodes."tx_eth0".args]
-  interface = "eth0"
-
-  [pipelines."multi_bridge".nodes."tx_eth1"]
-  type = "BatchTxNode"
-  queues = [0, 1]
-  [pipelines."multi_bridge".nodes."tx_eth1".args]
-  interface = "eth1"
-```
+* Test more multi-worker and multi-queue examples.
+* Implement flow direction.
+* Bypass logic is implemented for the inspector plugin through its shared state
+  and control events. `SetOperationalState` payload `2` sets bypass, while payload
+  `0` or `1` clears it; `UpdateConfiguration` can also set bypass through
+  `updates["bypass"]` equal to `true` or `1`. In bypass mode the inspector skips
+  inspection and does not increment `packets_inspected` or `bytes_inspected`.
+  There is no pipeline TOML `mode = "Bypass"` setting or `bypass_routes` node field;
+  routing changes are structural configuration changes outside this control-event
+  bypass mechanism.
